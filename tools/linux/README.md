@@ -70,7 +70,7 @@ Settings are saved in the same files the Hub uses. They apply the next time the 
 ## What has been tested
 
 - It's used for playing on CachyOS, with NVIDIA and AMD graphics. Other distributions haven't been tested.
-- The settings match the Hub in 0.98.27. Saving and reading them back was tested on copies of the 0.98.27 config files, and admin accounts against a real MariaDB. The newest settings and the admin window haven't been confirmed in a full game yet.
+- The settings match the Hub in 0.98.27. Saving and reading them back was tested on copies of the 0.98.27 config files, and admin accounts against a real MariaDB. The newest settings also work in the game. The admin window hasn't been confirmed in a full game yet.
 
 ## License
 
