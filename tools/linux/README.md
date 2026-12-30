@@ -6,21 +6,44 @@ It's one Python file. It downloads updates from the repack's own update feed and
 
 This is a community tool, not an official part of the repack.
 
-## What you need
+## Dependencies
 
-- An extracted Aetherfall repack, on a Linux drive if possible. The Wine prefix must be on one.
-- Python 3.8 or newer, and PyQt6 for the window.
-- For the servers, one of these:
-  - Docker
-  - A Java 25 or newer JDK and MariaDB 10.10 or newer
-- `umu-run`, from umu-launcher, Lutris or Faugus Launcher.
-- Microsoft .NET 4.8 in the Wine prefix. The game launcher needs it, and `aion.py` can install it.
+**Always needed**
 
-On Arch, CachyOS and similar, without Docker:
+| Dependency | What it's for | Arch / CachyOS package |
+| :--- | :--- | :--- |
+| **The Aetherfall repack** | The game and its servers. Not included here. | |
+| **Python 3.8+** | Runs `aion.py`. No pip packages needed. | `python` |
+| **PyQt6** (or PySide6) | The window. The commands work without it. | `python-pyqt6` |
+| **umu-run** | Runs the game through Proton. The one from Lutris or Faugus Launcher works too. | `umu-launcher` (multilib) |
+| **A Vulkan graphics driver** | DXVK, which draws the game | Depends on your graphics card |
+| **Microsoft .NET 4.8** | The game launcher, inside the Wine prefix | None: run `./aion.py winetricks dotnet48` |
+
+**For the servers, pick one**
+
+| Option | What it needs | Arch / CachyOS package |
+| :--- | :--- | :--- |
+| **Native** | A Java 25+ **JDK** (a JRE isn't enough) and MariaDB 10.10+ | `jdk-openjdk mariadb` |
+| **Docker** | Docker, running and usable by your user. It downloads Java and MariaDB images. | `docker` |
+
+**Optional**
+
+| Dependency | What it adds | Arch / CachyOS package |
+| :--- | :--- | :--- |
+| **vkBasalt** | The ReShade-style effects and FSR sharpening (`reshade`). Without it, the game starts without them. | `vkbasalt` (AUR) |
+| **Lutris** | A Lutris entry (`lutris`). The Flatpak version doesn't work for this. | `lutris` |
+| **libnotify** | Desktop notifications when no terminal is open | `libnotify` |
+
+Everything for a native setup on Arch or CachyOS:
 
 ```
-sudo pacman -S python-pyqt6 jdk-openjdk mariadb
+sudo pacman -S python-pyqt6 umu-launcher jdk-openjdk mariadb
+paru -S vkbasalt
 ```
+
+The second line is only for the graphics effects.
+
+The Wine prefix must be on a Linux drive. The repack can be on another drive, but a Linux drive is best.
 
 ## First start
 
