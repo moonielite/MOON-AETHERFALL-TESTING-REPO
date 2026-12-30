@@ -1,0 +1,77 @@
+# aion.py: Aetherfall on Linux
+
+`aion.py` runs the Aion Aetherfall 4.8 repack on Linux. The database and the login, chat and game servers run as normal Linux programs, and only the game client runs through Proton. It replaces the repack's PowerShell scripts and the Hub's server controls, updater and Mods Config.
+
+It's one Python file. It downloads updates from the repack's own update feed and contains no game files.
+
+This is a community tool, not an official part of the repack.
+
+## What you need
+
+- An extracted Aetherfall repack, on a Linux drive if possible. The Wine prefix must be on one.
+- Python 3.8 or newer, and PyQt6 for the window.
+- For the servers, one of these:
+  - Docker
+  - A Java 25 or newer JDK and MariaDB 10.10 or newer
+- `umu-run`, from umu-launcher, Lutris or Faugus Launcher.
+- Microsoft .NET 4.8 in the Wine prefix. The game launcher needs it, and `aion.py` can install it.
+
+On Arch, CachyOS and similar, without Docker:
+
+```
+sudo pacman -S python-pyqt6 jdk-openjdk mariadb
+```
+
+## First start
+
+Put `aion.py` in a folder of its own, then:
+
+```
+chmod +x aion.py
+./aion.py setup
+./aion.py winetricks dotnet48
+./aion.py gui
+```
+
+The first run looks for the repack and writes `aion.conf` next to the script. If it finds the wrong folder or none, set `repack =` in that file. `setup` lists anything that's still missing.
+
+To open it from your applications menu, run `./aion.py gui --shortcut`. To add it to Lutris, run `./aion.py lutris`.
+
+## The window
+
+`./aion.py gui` has Play, start and stop for the servers, updates, and the settings:
+
+- **Server settings...**: the settings in the Hub's Mods Config (rates, stores, bots, world and dungeons, rifts, quality of life), its presets, and the server ports. "No XP at all" turns all XP off and remembers your rates.
+- **Admin accounts...**: makes a game account an admin, or a normal player again.
+
+Settings are saved in the same files the Hub uses. They apply the next time the servers start. Ports can only be changed while the servers and the game are closed.
+
+## Commands
+
+| Command | What it does |
+| :--- | :--- |
+| `play` | Starts whatever isn't running, then opens the game |
+| `start`, `stop`, `status`, `logs` | Controls the servers and the database |
+| `update`, `verify` | Installs the latest repack update, or checks the install |
+| `settings`, `rates`, `ports` | Shows or changes the server settings |
+| `make-admin [NAME] [--remove]` | Lists accounts, or gives or takes away admin rights |
+| `mail-item` | Sends an item or kinah to a character |
+| `performance`, `disk-writes` | Lighter server profiles, and fewer writes for SSDs |
+| `renderer`, `shaders`, `reshade`, `hd-textures`, `glamour-skin` | Graphics options |
+
+`./aion.py --help` lists the rest, and `./aion.py COMMAND --help` explains one command.
+
+## Good to know
+
+- Close the game and run `./aion.py stop` before you shut down the PC, so the servers can save.
+- Back up `Server/database` before a big change. If your MariaDB is newer than the one that last used the data, `aion.py` asks before it upgrades the data. After an upgrade, the Windows Hub can't open that database. Docker uses a matching version by default.
+- To update `aion.py` itself, replace the file. Keep `aion.conf`.
+
+## What has been tested
+
+- It's used for playing on CachyOS, with NVIDIA and AMD graphics. Other distributions haven't been tested.
+- The settings match the Hub in 0.98.27. Saving and reading them back was tested on copies of the 0.98.27 config files, and admin accounts against a real MariaDB. The newest settings and the admin window haven't been confirmed in a full game yet.
+
+## License
+
+GPL-3.0, like the rest of this repository. See [LICENSE](../../LICENSE).
