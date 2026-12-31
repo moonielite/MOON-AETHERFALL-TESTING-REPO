@@ -46,7 +46,7 @@ import urllib.request
 import zipfile
 import zlib
 
-TOOL_VERSION = "1.6.0"
+TOOL_VERSION = "1.6.1"
 SCRIPT_PATH = os.path.realpath(__file__)
 SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "aion.conf")
@@ -4973,7 +4973,7 @@ class Setting:
         return parts[0] if len(set(parts)) == 1 else " / ".join(parts)
 
 
-# Every setting on the Hub's Mods Config pages, with its limits, defaults and presets (0.98.27).
+# Every setting on the Hub's Mods Config pages, with its limits, defaults and presets (0.98.30).
 _S = Setting
 RATE_SETTINGS = (
     _S("xp.off", "Experience and quests", "No XP at all", "bool", "false", keep=True,
@@ -5043,6 +5043,8 @@ STORE_SETTINGS = (
        vanilla="false", hardcore="false", hint="Simulate market supply and bids."),
     _S("central.market.simulation.enhanced_max_enchant", "Central Market", "Market Max +Enchant", "int", "10",
        0, 20, unit="+", vanilla="0", hardcore="0", hint="Max pre-enchanted stock (0 = none)."),
+    _S("central.market.online.enabled", "Central Market", "Cross-Repack Online Market", "bool", "false",
+       hint="Buy and sell with players on other repack servers, through the repack's website."),
     _S("playerbots.merchants.enable", "Road Merchant Bots", "Road Merchant Bots", "bool", "true",
        vanilla="true", hardcore="false", hint="Travelling bot merchants open shops."),
     _S("playerbots.merchants.price.scale_percent", "Road Merchant Bots", "Road Merchant Price %", "int", "100",
