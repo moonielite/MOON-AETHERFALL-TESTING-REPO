@@ -8,7 +8,14 @@ jobs:
   test:
     name: Build and test
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: servers, only: 'first hub_sees from_hub play double_click ports' }
+          - { part: settings, only: 'settings update share network shortcuts window' }
+          - { part: exe, only: 'first from_hub play share window double_click shortcuts' }
     defaults:
       run:
         shell: pwsh
@@ -34,6 +41,9 @@ jobs:
           python tools/windows/build.py tools/linux/aion.py work/aion-windows.py
           if (-not $?) { exit 1 }
           if (Compare-Object (Get-Content work/aion-windows.py) (Get-Content tools/windows/aion-windows.py)) { throw 'tools/windows/aion-windows.py is out of date: run build.py' }
+      - name: Build the .exe
+        if: matrix.part == 'exe'
+        run: |
           python tools/windows/build_exe.py work/aion-windows.py work/aion-py
           if (-not $?) { exit 1 }
           Compress-Archive work/aion-py aion-windows-exe.zip
@@ -46,24 +56,16 @@ jobs:
           python tools/windows/tests/mkmock.py 'work/Aetherfall Test' $env:JAVA_HOME $maria .
           & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe "/out:work\Aetherfall Test\Client\Aetherfall Launcher.exe" tools\windows\tests\FakeLauncher.cs
           mkdir shots | Out-Null
-      - name: Test the Python file
-        env: { PYTHONUTF8: '1' }
+      - name: Test
+        env: { PYTHONUTF8: '1', ONLY: '${{ matrix.only }}' }
         run: |
           $env:SHOTS = "$pwd\shots"; $env:AION_WINDOWS_PY = "$pwd\work\aion-windows.py"
-          python tools/windows/tests/run_tests.py 'work/Aetherfall Test' (Get-Command python).Source "$pwd\work\aion-windows.py"
-      - name: Test the .exe
-        if: always()
-        env: { PYTHONUTF8: '1', ONLY: 'first from_hub play share window double_click shortcuts' }
-        run: |
-          mkdir shots-exe | Out-Null
-          '{"Version": "0.98.32"}' | Set-Content 'work/Aetherfall Test/release.json'
-          $env:SHOTS = "$pwd\shots-exe"; $env:AION_WINDOWS_PY = "$pwd\work\aion-windows.py"
-          python tools/windows/tests/run_tests.py 'work/Aetherfall Test' "$pwd\work\aion-py\aion-py.exe"
+          $program = if ('${{ matrix.part }}' -eq 'exe') { @("$pwd\work\aion-py\aion-py.exe") } else { @((Get-Command python).Source, "$pwd\work\aion-windows.py") }
+          python tools/windows/tests/run_tests.py 'work/Aetherfall Test' @program
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: aion-windows
+          name: aion-windows-${{ matrix.part }}
           path: |
-            aion-windows-exe.zip
+            ${{ matrix.part == 'exe' && 'aion-windows-exe.zip' || 'shots' }}
             shots
-            shots-exe

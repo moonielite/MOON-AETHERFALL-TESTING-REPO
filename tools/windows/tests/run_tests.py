@@ -42,6 +42,10 @@ def forget_saved():
         os.unlink(p("Server", n, "saved.txt"))
 
 
+def r_java():
+    return p("Server", "runtime", "java", "bin", "java.exe")
+
+
 def test(name, needs_windows=False):
     def deco(f):
         if (ONLY and f.__name__ not in ONLY) or (needs_windows and os.environ.get("WINE")):
@@ -237,10 +241,6 @@ def network():
     assert m.has_address(a)
     s = m.ShareServer(m.Repack(ROOT)); assert s._reaches_itself(a)
     assert m.as_root([m.loop_command("delete", a)], "test") and not m.has_address(a)
-
-
-def r_java():
-    return p("Server", "runtime", "java", "bin", "java.exe")
 
 
 @test("the list of ports tells local ones from public ones")
