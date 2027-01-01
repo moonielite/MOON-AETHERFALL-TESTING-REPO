@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    name: Build and test
+    name: Test (${{ matrix.part }})
     runs-on: windows-latest
     timeout-minutes: 15
     strategy:
@@ -60,12 +60,13 @@ jobs:
         env: { PYTHONUTF8: '1', ONLY: '${{ matrix.only }}' }
         run: |
           $env:SHOTS = "$pwd\shots"; $env:AION_WINDOWS_PY = "$pwd\work\aion-windows.py"
-          $program = if ('${{ matrix.part }}' -eq 'exe') { @("$pwd\work\aion-py\aion-py.exe") } else { @((Get-Command python).Source, "$pwd\work\aion-windows.py") }
+          $program = @((Get-Command python).Source, "$pwd\work\aion-windows.py")
+          if ('${{ matrix.part }}' -eq 'exe') { $program = @("$pwd\work\aion-py\aion-py.exe") }
           python tools/windows/tests/run_tests.py 'work/Aetherfall Test' @program
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: aion-windows-${{ matrix.part }}
           path: |
-            ${{ matrix.part == 'exe' && 'aion-windows-exe.zip' || 'shots' }}
+            aion-windows-exe.zip
             shots
