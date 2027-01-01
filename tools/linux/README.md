@@ -32,6 +32,7 @@ This is a community tool, not an official part of the repack.
 | :--- | :--- | :--- |
 | **vkBasalt** | The ReShade-style effects and FSR sharpening (`reshade`). Without it, the game starts without them. | `vkbasalt` (AUR) |
 | **Lutris** | A Lutris entry (`lutris`). The Flatpak version doesn't work for this. | `lutris` |
+| **OpenSSL** | Share Server (`share`), which makes its own certificate with the `openssl` program | `openssl` |
 | **libnotify** | Desktop notifications when no terminal is open | `libnotify` |
 
 Everything for a native setup on Arch or CachyOS:
@@ -66,6 +67,8 @@ To open it from your applications menu, run `./aion.py gui --shortcut`. To add i
 
 - **Server settings...**: the settings in the Hub's Mods Config (rates, stores, bots, world and dungeons, rifts, quality of life), its presets, and the server ports. "No XP at all" turns all XP off and remembers your rates.
 - **Admin accounts...**: makes a game account an admin, or a normal player again.
+- **Share server...**: lets friends join your server over the internet. See below.
+- **Launcher only (no servers)**: opens the game without starting your servers, to play on someone else's.
 
 Settings are saved in the same files the Hub uses. They apply the next time the servers start. Ports can only be changed while the servers and the game are closed.
 
@@ -77,12 +80,27 @@ Settings are saved in the same files the Hub uses. They apply the next time the 
 | `start`, `stop`, `status`, `logs` | Controls the servers and the database |
 | `update`, `verify` | Installs the latest repack update, or checks the install |
 | `settings`, `rates`, `ports` | Shows or changes the server settings |
+| `play --no-servers` | Opens only the launcher, to play on someone else's server |
+| `share [on\|off\|check]` | Shares your server with friends, stops sharing, or tests it from outside |
+| `web-fix [on\|off]` | Switches the fix for in-game web windows on shared servers |
 | `make-admin [NAME] [--remove]` | Lists accounts, or gives or takes away admin rights |
 | `mail-item` | Sends an item or kinah to a character |
 | `performance`, `disk-writes` | Lighter server profiles, and fewer writes for SSDs |
 | `renderer`, `shaders`, `reshade`, `hd-textures`, `glamour-skin` | Graphics options |
 
 `./aion.py --help` lists the rest, and `./aion.py COMMAND --help` explains one command.
+
+## Playing with friends
+
+**Hosting:** Share Server works like the one in the Hub. It opens TCP ports 2106, 7777, 10241 and 8443 on your router and firewall, shows the address to give your friends, and tests it from outside. Stop sharing puts everything back.
+
+- You need repack 0.98.32 or newer, and so do your friends.
+- You need a public IPv4 address. If your router doesn't support UPnP, forward the ports yourself and use `./aion.py share on --manual`.
+- Anyone who reaches your address can try to join. Never forward port 8091.
+
+**Joining:** enter the host's address and login port in the game launcher, under Launch settings > Server connection. Then use **Launcher only (no servers)**.
+
+On a shared server, the in-game web windows (Central Market, Companions and others) don't load under Proton. `aion.py` fixes this by changing one check in your copy of `Client/bin64/AionIconBridge.dll`. The encryption and certificate checks stay as they are. It's on by default, and `./aion.py web-fix off` puts the original file back.
 
 ## Good to know
 

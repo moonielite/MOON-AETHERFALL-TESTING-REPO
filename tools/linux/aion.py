@@ -17,24 +17,36 @@ This tool replaces all of that on Linux:
 
 Everyday use:
     ./aion.py play      start everything that isn't running, then open the game
+    ./aion.py play --no-servers
+                        open only the launcher, to play on someone else's server
     ./aion.py stop      save and shut everything down
     ./aion.py status    what's running and how much memory it uses
+    ./aion.py share on  let friends join your server over the internet
 
 Run ./aion.py --help for every command. Python 3.8+ standard library only.
 """
 
 import argparse
 import concurrent.futures
+import contextlib
 import datetime
 import errno
+import fcntl
 import glob
 import hashlib
+import html
+import http.client
+import ipaddress
 import json
 import os
 import queue
 import re
+import secrets
+import shlex
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -42,11 +54,13 @@ import threading
 import time
 import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-TOOL_VERSION = "1.6.1"
+TOOL_VERSION = "1.9.0"
 SCRIPT_PATH = os.path.realpath(__file__)
 SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
 CONFIG_PATH = os.path.join(SCRIPT_DIR, "aion.conf")
@@ -59,6 +73,10 @@ DEFAULT_DB_IMAGE = "mariadb:11.8"
 DOWNLOAD_WORKERS = 6
 DEFAULT_JAVA_IMAGE = "eclipse-temurin:25-jdk"
 MIN_JAVA = 25
+
+
+# Where the game launcher has the address of the server it connects to.
+LAUNCHER_ADDRESS = "Launch settings > Server connection"
 
 
 class ServerDef:
@@ -475,6 +493,10 @@ renderer = dxvk
 # How the launcher window is drawn: software (reliable under Proton) or hardware.
 # Only the launcher; the game itself always uses the graphics card.
 launcher_rendering = software
+# The in-game web windows (journey, companions, market) on someone else's shared server don't open under
+# Proton without a small fix in Client/bin64/AionIconBridge.dll. on = 'play' makes sure the fix is there.
+# Switch with: ./aion.py web-fix on|off
+web_fix = on
 """
 
 
@@ -904,7 +926,8 @@ class NativeRuntime:
             self._wait_gone("db", timeout)
 
     # -- Java servers ------------------------------------------------------
-    def start_java(self, server, args, extra_env):
+    def start_java(self, server, args, extra_env, folders=()):
+        """folders: read-only folders outside the repack that the server needs (Docker has to be told)."""
         env = dict(os.environ)
         env.update(extra_env)
         self._spawn(server.name, [self.java] + args, self.r.server_dir(server), env, server.main_class)
@@ -1107,7 +1130,7 @@ class DockerRuntime:
             self._compiler_ok[image] = res.returncode != 0 or "jdk.compiler" in res.stdout
         return self._compiler_ok[image]
 
-    def start_java(self, server, args, extra_env):
+    def start_java(self, server, args, extra_env, folders=()):
         self.ensure_image(self.java_image)
         if not self.image_has_compiler(self.java_image):
             raise AionError("The Docker image %s has no Java compiler, which the game server needs to compile "
@@ -1116,6 +1139,8 @@ class DockerRuntime:
         cmd = self._base_run(server.name, self.r.server_dir(server))
         for k, v in extra_env.items():
             cmd += ["-e", "%s=%s" % (k, v)]
+        for folder in folders:
+            cmd += ["-v", "%s:%s:ro" % (folder, folder)]
         cmd += ["--stop-signal", "SIGINT", "--entrypoint", "java", self.java_image] + args
         res = run(cmd)
         if res.returncode != 0:
@@ -1767,7 +1792,7 @@ class Servers:
 
     def start(self, servers=None):
         servers = servers or SERVERS
-        started = {}
+        started, share = {}, ShareServer(self.r)
         for server in servers:
             if self.rt.is_running(server.name):
                 continue
@@ -1782,7 +1807,9 @@ class Servers:
                 # ports in /proc/net/tcp6, where Wine's port table (and so the
                 # game launcher's "Login port open" check) doesn't look.
                 args = ["-Djava.net.preferIPv4Stack=true"] + list(args)
-            self.rt.start_java(server, args, extra)
+            shared = server.name == "game-server" and share.on
+            self.rt.start_java(server, args, dict(extra, **share.environment()) if shared else extra,
+                               [share.base] if shared else [])
             started[server.name] = time.time()
             time.sleep(1.0)
         return started
@@ -4083,6 +4110,142 @@ class GlamourSkin:
 # Verify (port of Control/Verify-Repack.ps1)
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# In-game web windows on a shared server
+# --------------------------------------------------------------------------
+
+def byte_pattern(text):
+    """A regular expression for bytes written as hex, where ???? stands for any four bytes."""
+    return b"".join(b".{4}" if word == "????" else re.escape(bytes.fromhex(word)) for word in text.split())
+
+
+class WebWindowsFix:
+    """On a shared server (repack 0.98.32 and newer) AionIconBridge.dll fetches the in-game web windows over TLS.
+    It only accepts a page once DecryptMessage returns SEC_I_CONTEXT_EXPIRED for the server's closing notice.
+    Wine never returns that: it reports success without data, so every page is thrown away. With the fix, success
+    on a TLS alert record (first byte 0x15) counts as the closing notice too. Nothing else changes: the
+    certificate is still checked, and a connection that is cut off is still refused.
+
+    The code is found by its surroundings, not by the file's hash, so it also works after an update as long as the
+    function itself is the same. Undoing it gives back the original file byte for byte."""
+
+    DLL = "Client/bin64/AionIconBridge.dll"
+    FEATURE = b"closed before its TLS shutdown"     # only a DLL with secure windows has this message
+    CHECK = bytes.fromhex("3d17030900")             # cmp eax, SEC_I_CONTEXT_EXPIRED
+    BEFORE = ("488b0e488d5424288b46084533c92bc148894c244889442440488d4b10488d442440c7442444010000004533c048 "
+              "8944243048c74424500000000048897c245848c74424600000000048897c246848c74424700000000048897c2478 "
+              "897c2428c744242c04000000e8 ???? 3d18030980751e4d8bce4d8bc4488bd6498bcde8 ???? 84c00f84 ???? "
+              "e9 ????")
+    AFTER = ("0f84 ???? 85c00f85 ???? 488d5c24400f1f4000")
+    CODE = re.compile(b"(?P<before>" + byte_pattern(BEFORE) + b")(?P<check>" + re.escape(CHECK) + b"|\\xe9.{4})"
+                      + byte_pattern(AFTER), re.S)
+    ROOM = 26                                       # bytes our own check needs
+
+    def __init__(self, repack, cfg=None):
+        self.path = Updater(repack).live_path(self.DLL)
+        self.wanted = ((cfg or {}).get("client.web_fix") or "on").strip().lower() != "off"
+
+    @staticmethod
+    def _code_section(data):
+        """(file offset, used size, stored size) of the section with the program code."""
+        pe = int.from_bytes(data[60:64], "little")
+        if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+            return None
+        table = pe + 24 + int.from_bytes(data[pe + 20:pe + 22], "little")
+        for i in range(int.from_bytes(data[pe + 6:pe + 8], "little")):
+            s = data[table + 40 * i:table + 40 * i + 40]
+            if s[:8].rstrip(b"\0") == b".text":
+                used, stored, at = (int.from_bytes(s[n:n + 4], "little") for n in (8, 16, 20))
+                return at, used, stored
+        return None
+
+    def _look(self, data):
+        """(state, the other version of the file). State: stock, fixed, none (this version has no secure windows)
+        or unknown (the code isn't what we know)."""
+        if self.FEATURE not in data:
+            return "none", None
+        section, found = self._code_section(data), list(self.CODE.finditer(data))
+        if not section or len(found) != 1:
+            return "unknown", None
+        at, used, stored = section
+        check, room = found[0].start("check"), at + used
+        if not at <= check < at + used or used + self.ROOM > min(stored, (used + 4095) // 4096 * 4096):
+            return "unknown", None
+
+        def jump(source, target, op=b"\xe9"):       # offsets in the file; within one section distances are the same
+            return op + (target - source - len(op) - 4).to_bytes(4, "little", signed=True)
+        back = check + len(self.CHECK)
+        done = back + 6 + int.from_bytes(data[back + 2:back + 6], "little", signed=True)    # where "je" goes
+        ours = bytes.fromhex("85c0 750c 488b0e 803915")     # test eax,eax; jne +12; mov rcx,[rsi]; cmp byte [rcx],15h
+        ours += jump(room + len(ours), done, b"\x0f\x84") + self.CHECK                  # je done; the original check
+        ours += jump(room + len(ours), back)
+        out, now = bytearray(data), data[room:room + self.ROOM]
+        if data[check:back] == self.CHECK and not any(now):
+            out[check:back], out[room:room + self.ROOM] = jump(check, room), ours
+            return "stock", bytes(out)
+        if data[check:back] == jump(check, room) and now == ours:
+            out[check:back], out[room:room + self.ROOM] = self.CHECK, bytes(self.ROOM)
+            return "fixed", bytes(out)
+        return "unknown", None
+
+    def look(self):
+        try:
+            with open(self.path, "rb") as f:
+                return self._look(f.read())
+        except FileNotFoundError:
+            return "none", None
+
+    def state(self):
+        return self.look()[0]
+
+    def original_hash(self):
+        """The hash of the repack's own file when ours is in its place, else None."""
+        state, other = self.look()
+        return sha256_bytes(other) if state == "fixed" else None
+
+    def switch(self, on):
+        """Returns the state before."""
+        state, other = self.look()
+        if state == ("stock" if on else "fixed"):
+            write_bytes_atomic(self.path, other, os.stat(self.path).st_mode & 0o7777)
+        return state
+
+    def before_play(self, own_server):
+        """Put the fix in place when it's wanted; an update or a repair brings the repack's own file back."""
+        if not self.wanted:
+            return
+        try:
+            state = self.switch(True)
+        except OSError as e:
+            warn("Couldn't install the fix for the web windows on shared servers: %s" % e)
+            return
+        if state == "stock":
+            say("Installed the fix for the in-game web windows on shared servers.")
+        elif state == "unknown" and not own_server:
+            warn("This repack version's web windows work differently from what aion.py knows, so its fix for shared "
+                 "servers wasn't installed. If the journey or companion window doesn't open, look for a newer aion.py.")
+
+
+def cmd_web_fix(ctx):
+    fix, action = WebWindowsFix(ctx.repack, ctx.cfg), ctx.args.action
+    if action != "status":
+        if find_aion_clients():
+            raise AionError("Close the game first.")
+        fix.wanted = action == "on"
+        fix.switch(fix.wanted)
+        set_or_add_config_value("web_fix", action, "client")
+    state = fix.state()
+    if state == "none":
+        say("This repack version has no secure web windows, so there's nothing to fix.")
+    elif state == "unknown":
+        say("This repack version's web windows work differently from what aion.py knows; the file is left as it is.")
+    else:
+        say("The fix for web windows on shared servers is %s." % (green("installed") if state == "fixed" else
+                                                                  "not installed"))
+        if fix.wanted != (state == "fixed"):
+            say(dim("  'play' installs it." if fix.wanted else "  'play' leaves it as it is, because it's switched off."))
+
+
 def verify_files(repack, show=25):
     up = Updater(repack)
     manifest = read_json(repack.p("FILES.json"))
@@ -4129,6 +4292,8 @@ def verify_files(repack, show=25):
         if os.path.isfile(path):
             actual = sha256_file(path, lambda n: prog.add(n))
             ok = actual == str(e["sha256"]).lower() or generated.get(rel) == actual
+            if not ok and rel == WebWindowsFix.DLL:         # our own change isn't damage
+                ok = WebWindowsFix(repack).original_hash() == str(e["sha256"]).lower()
         elif rel in ("Client/bin32/d3d9.dll", "Client/bin64/d3d9.dll"):
             disabled = path[:-len("d3d9.dll")] + "d3d9.dxvk-disabled.dll"
             ok = os.path.isfile(disabled) and sha256_file(disabled) == str(e["sha256"]).lower()
@@ -4179,9 +4344,9 @@ def cleanup_old_attempts(repack):
             pass
 
 
-def start_everything(ctx, allow_upgrade=False):
+def start_everything(ctx, allow_upgrade=False, share=None):
     """Database + init steps + servers; returns once all servers are ready."""
-    db, servers = ctx.db(), ctx.servers()
+    db, servers, share = ctx.db(), ctx.servers(), share or ShareServer(ctx.repack)
     cleanup_old_attempts(ctx.repack)
     running = servers.running()
     if len(running) == len(SERVERS) and ServerReady.all_ready(ctx.repack):
@@ -4190,6 +4355,7 @@ def start_everything(ctx, allow_upgrade=False):
     say(bold("Starting Aion Aetherfall %s" % ctx.repack.version) + dim("  [servers: %s]" % ctx.runtime.describe()))
     if not running:
         servers.check_ports_free()
+        share.before_start()
     started_db = db.ensure_running(allow_upgrade=allow_upgrade)
     say("  %-6s %s %s" % ("db", green("ready"), dim("(127.0.0.1:%d%s)" % (db.port, ", started" if started_db else ""))))
     if not running:
@@ -4200,6 +4366,7 @@ def start_everything(ctx, allow_upgrade=False):
         say(dim("  The game server usually needs a few minutes to load the world."))
     servers.wait_ready(started)
     say(green("All servers are up."))
+    share.after_start()
 
 
 class ServerReady:
@@ -4253,8 +4420,23 @@ def wait_for_game_to_close(process, appear_timeout=900):
 
 
 def cmd_play(ctx):
-    desktop_notify("Starting the servers. The launcher opens when they're up, which can take a few minutes.")
-    start_everything(ctx, ctx.args.allow_db_upgrade)
+    only_launcher = ctx.args.no_servers
+    ports = ServerPorts(ctx.repack)
+    if only_launcher:
+        desktop_notify("Opening the launcher without starting your servers.")
+        say("Only the launcher: your own servers are left as they are.")
+    else:
+        if ports.launcher() and not ports.launcher_is_local():
+            warn("The launcher is set to another server (%s:%d). To play on your own, change it in the launcher to "
+                 "127.0.0.1 and port %d: %s."
+                 % (ports.launcher() + (ports.values["login"], LAUNCHER_ADDRESS)))
+        desktop_notify("Starting the servers. The launcher opens when they're up, which can take a few minutes.")
+        start_everything(ctx, ctx.args.allow_db_upgrade)
+    share = ShareServer(ctx.repack)
+    if share.on and ports.launcher_is_local() and (not only_launcher or ports.values["game"] in listening_ports()) \
+            and not share.make_reachable_here():
+        warn("This PC can't reach itself at %s, the address of your shared server, so the game will stop after the "
+             "server list. Friends can still join." % share.address)
     client = ctx.client()
     if find_aion_clients():
         say("The game is already open.")
@@ -4264,6 +4446,7 @@ def cmd_play(ctx):
     if prefix_has_dotnet(client.prefix) is False:
         warn(DOTNET_ADVICE % nice_path(SCRIPT_PATH))
     say(client.prepare())
+    WebWindowsFix(ctx.repack, ctx.cfg).before_play(not ports.launcher() or ports.launcher_is_local())
     if client.shader_compiler_wanted() == "microsoft" and client.shader_compiler() == "wine":
         warn("Client/bin64/%s.dll is missing, so Wine's shader compiler is used. Check the install with: %s verify"
              % (GAME_D3DX9, nice_path(SCRIPT_PATH)))
@@ -4306,6 +4489,15 @@ def cmd_play(ctx):
             warn("Couldn't change how the launcher is drawn: %s" % e)
     log = client.launch()
     say(green("Opening the game launcher...") + dim("  (Proton output: %s)" % nice_path(log)))
+    if only_launcher:
+        address = ports.launcher()
+        if address and ports.launcher_is_local() and address[1] not in listening_ports():
+            warn("The launcher is set to your own server (%s:%d), which isn't running. For someone else's, enter their "
+                 "address and login port in the launcher: %s, then Save settings."
+                 % (address + (LAUNCHER_ADDRESS,)))
+        elif address:
+            say("It connects to %s:%d. You can change that in the launcher: %s." % (address + (LAUNCHER_ADDRESS,)))
+        return
     say("Log in with any username and password; the account is created on first login.")
     if not ctx.args.stop_after:
         say(dim("When you're done, quit the game and run: %s stop" % nice_path(SCRIPT_PATH)))
@@ -4321,6 +4513,13 @@ def cmd_play(ctx):
         warn("The launcher didn't open, so the servers were left running. Proton's output: %s" % nice_path(log))
         desktop_notify("The launcher didn't open. The servers are still running; see %s" % nice_path(log), urgent=True)
         return
+    friends = players_online(ctx.db()) if ShareServer(ctx.repack).on else 0
+    if friends:
+        text = "%s still playing on your server, so it keeps running." % (
+            "1 friend is" if friends == 1 else "%d friends are" % friends)
+        say(yellow(text) + " Stop it with: %s stop" % nice_path(SCRIPT_PATH))
+        desktop_notify(text)
+        return
     say(bold("The game is closed. Saving and stopping the servers..."))
     clean = ctx.servers().stop()
     say("  stopping db...")
@@ -4328,6 +4527,23 @@ def cmd_play(ctx):
     say(green("Stopped.") if clean else yellow("Stopped, but a server had to be forced to quit."))
     desktop_notify("The servers are saved and stopped." if clean
                    else "The servers are stopped, but one had to be forced to quit.")
+
+
+def players_online(db, patience=15):
+    """How many people are in the game, bots aside. Your own character takes a moment to leave."""
+    bots = ""
+    deadline = time.time() + patience
+    while True:
+        try:
+            if not bots and db.query_int("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='aetherfall_gs' "
+                                         "AND TABLE_NAME='playerbot_roster'"):
+                bots = " AND id NOT IN (SELECT player_id FROM aetherfall_gs.playerbot_roster)"
+            count = db.query_int("SELECT COUNT(*) FROM aetherfall_gs.players WHERE online=1 AND account_id>0" + bots)
+        except AionError:
+            return 0
+        if not count or time.time() > deadline:
+            return count
+        time.sleep(2)
 
 
 def cmd_stop(ctx):
@@ -4387,6 +4603,10 @@ def cmd_status(ctx):
         say("  %-6s %s" % ("client", dim("not running")))
     if total:
         say(dim("  total memory: %s" % human_bytes(total)))
+    share = ShareServer(r)
+    if share.state:
+        say("  Shared with friends: %s" % ("address %s, login port %d" % (share.address, wanted.values["login"]) if share.on
+                                           else "no, but there's something left to do; see '%s share'" % nice_path(SCRIPT_PATH)))
 
 
 def cmd_logs(ctx):
@@ -4430,8 +4650,8 @@ def cmd_update(ctx):
         return
 
     def before_install():
-        if find_aion_clients():
-            raise AionError("Close Aion before updating.")
+        if windows_programs(*GAME_PROGRAMS):
+            raise AionError("Close the game and its launcher before updating.")
         try:
             running = ctx.servers().running()
         except AionError:
@@ -4764,6 +4984,8 @@ class ServerPorts:
             status = self._port(gs, "gameserver.website_status.port", None)
             if status:
                 used[status] = "the server's status page"
+        if gs.get("gameserver.web.share"):
+            used[ShareServer.SECURE] = "Share Server"
         for name in self.DEFAULTS:
             port, label = values[name], self.LABELS[name][0]
             if not 1 <= port <= 65535:
@@ -4871,6 +5093,1190 @@ class ServerPorts:
         write_text_atomic(path, json.dumps(data))
         return True
 
+
+# --------------------------------------------------------------------------
+# Share Server: friends join over the internet (like the Hub's, new in 0.98.32)
+# --------------------------------------------------------------------------
+
+def and_list(items):
+    items = [str(i) for i in items]
+    return ", ".join(items[:-1]) + " and " + items[-1] if len(items) > 1 else "".join(items)
+
+
+def is_public_ip(text):
+    try:
+        ip = ipaddress.IPv4Address(text)
+    except ValueError:
+        return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+def route_source(address):
+    """This PC's own address on the way to an IPv4 address, or None without a route. Sends nothing."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((address, 9))
+        return s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def has_address(address):
+    """Whether an IPv4 address is one of this PC's own."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def open_to_network(port):
+    """Whether something listens on a TCP port for other PCs too, not only for this one."""
+    for table, own in (("/proc/net/tcp", "7F"), ("/proc/net/tcp6", None)):
+        try:
+            with open(table) as f:
+                next(f, None)
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 4 or fields[3] != "0A":
+                        continue
+                    address, number = fields[1].rsplit(":", 1)
+                    if int(number, 16) != port:
+                        continue
+                    # 127.x.x.x, as the kernel writes it on PCs (lowest byte last), or ::1
+                    if not (address[-2:] == own if own else address == "0" * 24 + "01000000"):
+                        return True
+        except OSError:
+            pass
+    return False
+
+
+def https_get(host, path, timeout=10):
+    """(status, text) of a small page, asked for over IPv4 and without a proxy, because the two sites
+    Share Server uses answer for the address that the question comes from."""
+    error = None
+    for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
+        conn = http.client.HTTPSConnection(host, timeout=timeout)
+        try:
+            conn.sock = ssl.create_default_context().wrap_socket(
+                socket.create_connection(info[4], timeout), server_hostname=host)
+            conn.request("GET", path, headers={"User-Agent": "aion.py", "Cache-Control": "no-cache"})
+            reply = conn.getresponse()
+            return reply.status, reply.read(4096).decode("ascii", "replace").strip()
+        except (OSError, http.client.HTTPException) as e:
+            error = e
+        finally:
+            conn.close()
+    raise OSError("%s didn't answer (%s)" % (host, error))
+
+
+def public_address():
+    """The address the internet sees this PC at, or None if api.ipify.org (which the Hub uses too) doesn't say."""
+    try:
+        status, text = https_get("api.ipify.org", "/")
+        return str(ipaddress.IPv4Address(text)) if status == 200 else None
+    except (OSError, ValueError):
+        return None
+
+
+def ports_seen_from_outside(ports):
+    """{port: True, False, or None if it couldn't be tested}. portchecker.io, which the Hub uses too, tries to
+    connect to the address the question comes from."""
+    def ask(port):
+        try:
+            status, text = https_get("portchecker.io", "/api/me/%d" % port, timeout=20)
+        except OSError:
+            return None
+        return {"true": True, "false": False}.get(text.lower()) if status == 200 else None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ports)) as pool:
+        return dict(zip(ports, pool.map(ask, ports)))
+
+
+def as_root(commands, reason):
+    """Run commands as root after one password prompt: sudo's in a terminal, the desktop's password window
+    otherwise. False if that didn't work out."""
+    say("  %s That needs your password, for:" % reason)
+    for c in commands:
+        say(dim("      " + " ".join(shlex.quote(a) for a in c)))
+    cmd = commands[0]
+    if len(commands) > 1:
+        cmd = ["/bin/sh", "-c", " && ".join(" ".join(shlex.quote(a) for a in c) for c in commands)]
+    if os.geteuid() != 0:
+        if sys.stdin.isatty() and shutil.which("sudo"):
+            cmd = ["sudo"] + cmd
+        elif shutil.which("pkexec"):
+            cmd = ["pkexec"] + cmd
+        else:
+            return False
+    try:
+        return subprocess.call(cmd) == 0
+    except OSError:
+        return False
+
+
+def admin_tool(name):
+    """The full path of a program that may be in a folder only root has in its PATH."""
+    return shutil.which(name, path=os.environ.get("PATH", "/usr/bin") + ":/usr/bin:/usr/sbin:/sbin")
+
+
+class HomeNetwork:
+    """How this PC reaches the internet: its address at home and the router's."""
+
+    def __init__(self):
+        self.lan = route_source("192.0.2.1")        # an address reserved for examples; nothing is sent to it
+        if not self.lan:
+            raise AionError("This PC has no internet connection right now (no IPv4 route).")
+        self.gateway = None
+        self.direct = is_public_ip(self.lan)        # no router in between
+        if self.direct:
+            return
+        self.gateway, card = self._default_route()
+        if not self.gateway or self._is_tunnel(card) or route_source(self.gateway) != self.lan:
+            raise AionError("This PC's internet connection goes through a VPN or another tunnel, so nobody can "
+                            "connect to it from outside. Turn the VPN off and try again.")
+
+    @staticmethod
+    def _default_route():
+        best = None
+        try:
+            with open("/proc/net/route") as f:
+                next(f, None)
+                for line in f:
+                    card, target, gateway, flags, _, _, metric, mask = line.split()[:8]
+                    if int(target, 16) or int(mask, 16) or int(flags, 16) & 3 != 3:       # 3: up, and has a gateway
+                        continue
+                    if best is None or int(metric) < best[0]:
+                        best = int(metric), socket.inet_ntoa(int(gateway, 16).to_bytes(4, sys.byteorder)), card
+        except (OSError, ValueError):
+            pass
+        return best[1:] if best else (None, None)
+
+    def router_mac(self):
+        """The router's hardware address, to tell it from others: most use the same few addresses at home. None if
+        it's not known."""
+        for again in range(5 if self.gateway else 0):
+            if again == 1:                  # not contacted lately: an empty packet has the system look it up
+                with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.sendto(b"", (self.gateway, 9))
+            if again:
+                time.sleep(0.1)
+            try:
+                with open("/proc/net/arp") as f:
+                    for fields in (line.split() for line in f):
+                        if fields[0] == self.gateway and int(fields[2], 16) & 2:        # 2: it has answered
+                            return fields[3].lower()
+            except (OSError, ValueError, IndexError):
+                pass
+        return None
+
+    @staticmethod
+    def _is_tunnel(card):
+        """Whether a network interface is a tunnel (WireGuard, OpenVPN...), not a network card."""
+        folder = "/sys/class/net/%s/" % card
+        try:
+            with open(folder + "type") as f:
+                kind = f.read().strip()
+        except OSError:
+            return False
+        return kind != "1" or os.path.exists(folder + "tun_flags")
+
+
+class RouterRefused(AionError):
+    """The router answered with an error. code: its UPnP error number, 0 if it gave none."""
+
+    def __init__(self, code):
+        AionError.__init__(self, "UPnP error %d" % code if code else "no usable answer")
+        self.code = code
+
+
+class Router:
+    """The port forwards a home router sets up itself when a program asks over UPnP, as the Hub does. Only the
+    router is contacted: directly, without redirects, and with small answers only."""
+    SEARCH = ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2")
+    SERVICE = re.compile(r"^urn:schemas-upnp-org:service:WAN(IP|PPP)Connection:[12]$")
+    MAX_ANSWER = 256 * 1024
+
+    def __init__(self, gateway, lan, service, control):
+        self.gateway, self.lan, self.service, self.control = gateway, lan, service, control
+        try:
+            address = self._call("GetExternalIPAddress").get("NewExternalIPAddress", "")
+            self.external = "" if address == "0.0.0.0" else str(ipaddress.IPv4Address(address))
+        except (AionError, OSError, ValueError):
+            self.external = ""          # not connected, or it doesn't say
+
+    @classmethod
+    def find(cls, gateway, lan, wait=4.0):
+        """The router's port forwarding, or None if it doesn't offer any."""
+        best, seen, end, again = None, set(), time.time() + wait, 0
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind((lan, 0))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(lan))
+            while time.time() < end:
+                if time.time() >= again:
+                    again = time.time() + 1.5
+                    # To the router itself first: a firewall here only lets its answers in after that.
+                    for host in (gateway, "239.255.255.250"):
+                        for target in cls.SEARCH:
+                            s.sendto(("M-SEARCH * HTTP/1.1\r\nHOST: %s:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n"
+                                      "ST: %s\r\n\r\n" % (host, target)).encode("ascii"), (host, 1900))
+                s.settimeout(max(0.05, min(again, end) - time.time()))
+                try:
+                    answer, sender = s.recvfrom(4096)
+                except OSError:
+                    continue
+                m = re.search(rb"(?im)^location:[ \t]*(\S+)", answer)
+                if sender[0] != gateway or not m or m.group(1) in seen:
+                    continue
+                seen.add(m.group(1))
+                for service, control in cls._services(gateway, lan, m.group(1).decode("latin-1")):
+                    router = cls(gateway, lan, service, control)
+                    if is_public_ip(router.external):
+                        return router
+                    if best is None or (router.external and not best.external):
+                        best = router
+                if best and best.external:
+                    return best
+        except OSError:
+            pass
+        finally:
+            s.close()
+        return best
+
+    @classmethod
+    def _services(cls, gateway, lan, url):
+        """[(service type, control address)] from the router's description of itself."""
+        try:
+            tree = cls._ask(gateway, lan, url)
+        except (OSError, ValueError):
+            return []
+        name = lambda e: e.tag.rsplit("}", 1)[-1]
+        bases = [(e.text or "").strip() for e in tree.iter() if name(e) == "URLBase"] + [url]
+        found = []
+        for entry in tree.iter():
+            values = {name(e): (e.text or "").strip() for e in entry} if name(entry) == "service" else {}
+            if cls.SERVICE.match(values.get("serviceType", "")) and values.get("controlURL"):
+                for base in bases:
+                    control = urllib.parse.urljoin(base, values["controlURL"])
+                    if cls._is_own(gateway, control):
+                        found.append((values["serviceType"], control))
+                        break
+        return found
+
+    @staticmethod
+    def _is_own(gateway, url):
+        try:
+            parts = urllib.parse.urlsplit(url)
+            return parts.scheme == "http" and parts.hostname == gateway and not parts.username and (parts.port or 80) > 0
+        except ValueError:
+            return False
+
+    @classmethod
+    def _ask(cls, gateway, lan, url, body=None, headers=None):
+        """One request to the router, its answer read as XML. Raises OSError or ValueError."""
+        if not cls._is_own(gateway, url):
+            raise ValueError("not the router's own address")
+        parts = urllib.parse.urlsplit(url)
+        conn = http.client.HTTPConnection(gateway, parts.port or 80, timeout=5, source_address=(lan, 0))
+        try:
+            conn.request("GET" if body is None else "POST", (parts.path or "/") + ("?" + parts.query if parts.query else ""),
+                         body, headers or {})
+            answer = conn.getresponse().read(cls.MAX_ANSWER + 1)
+        except http.client.HTTPException as e:
+            raise OSError("unexpected answer: %s" % type(e).__name__)
+        finally:
+            conn.close()
+        # Plain XML only: no document types, so no entities, and nothing hidden in another encoding.
+        if len(answer) > cls.MAX_ANSWER or b"\0" in answer or re.search(rb"<!(?!--|\[CDATA\[)", answer):
+            raise ValueError("unexpected answer")
+        try:
+            return ET.fromstring(answer.strip())
+        except (ET.ParseError, LookupError) as e:
+            raise ValueError("unexpected answer: %s" % e)
+
+    def _call(self, action, *fields):
+        """Run one action of the router's service. Returns the values in its answer."""
+        values = "".join("<%s>%s</%s>" % (k, html.escape(str(v)), k) for k, v in fields)
+        body = ('<?xml version="1.0"?>\r\n<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:%s xmlns:u="%s">%s</u:%s>'
+                '</s:Body></s:Envelope>\r\n' % (action, self.service, values, action))
+        try:
+            tree = self._ask(self.gateway, self.lan, self.control, body.encode("utf-8"),
+                             {"Content-Type": 'text/xml; charset="utf-8"',
+                              "SOAPAction": '"%s#%s"' % (self.service, action)})
+        except ValueError:
+            raise RouterRefused(0)
+        answer = {e.tag.rsplit("}", 1)[-1]: (e.text or "").strip() for e in tree.iter()}
+        if "errorCode" in answer or action + "Response" not in answer:
+            code = answer.get("errorCode", "")
+            raise RouterRefused(int(code) if code.isdigit() else 0)
+        return answer
+
+    @staticmethod
+    def _key(port):
+        return ("NewRemoteHost", ""), ("NewExternalPort", port), ("NewProtocol", "TCP")
+
+    def get(self, port):
+        """Where the router sends a TCP port: (address, port there, on, name), or None."""
+        try:
+            answer = self._call("GetSpecificPortMappingEntry", *self._key(port))
+        except RouterRefused as e:
+            if e.code in (713, 714):        # no such entry
+                return None
+            raise
+        inside = answer.get("NewInternalPort", "")
+        return (answer.get("NewInternalClient", ""), int(inside) if inside.isdigit() else 0,
+                answer.get("NewEnabled", "1").lower() in ("1", "true", "yes"), answer.get("NewPortMappingDescription", ""))
+
+    def add(self, port, name):
+        """Send a TCP port to this PC until it's removed."""
+        self._call("AddPortMapping", *self._key(port), ("NewInternalPort", port), ("NewInternalClient", self.lan),
+                   ("NewEnabled", 1), ("NewPortMappingDescription", name), ("NewLeaseDuration", 0))
+
+    def remove(self, port):
+        try:
+            self._call("DeletePortMapping", *self._key(port))
+        except RouterRefused as e:
+            if e.code not in (713, 714):
+                raise
+
+
+class Firewall:
+    """This PC's own firewall, if it's ufw or firewalld. Changing it takes the administrator's password."""
+    NAME = "Aion Aetherfall Share Server"
+
+    @staticmethod
+    def active():
+        """'ufw', 'firewalld' or None."""
+        if admin_tool("ufw"):
+            try:
+                with open("/etc/ufw/ufw.conf") as f:
+                    if re.search(r"(?mi)^\s*ENABLED\s*=\s*[\"']?yes", f.read()):
+                        return "ufw"
+            except OSError:
+                pass
+        if admin_tool("firewall-cmd") and shutil.which("systemctl") \
+                and run(["systemctl", "is-active", "firewalld"]).stdout.strip() == "active":
+            return "firewalld"
+        return None
+
+    @classmethod
+    def opening(cls, kind, ports):
+        """(the commands that let friends in, what to remember to undo them)."""
+        rule = {"kind": kind, "ports": sorted(ports)}
+        if kind == "ufw":
+            return [[admin_tool("ufw"), "allow"] + cls._ufw_rule(ports) + ["comment", cls.NAME]], rule
+        tool, card = admin_tool("firewall-cmd"), HomeNetwork._default_route()[1]
+        rule["zone"] = (run([tool, "--get-zone-of-interface=%s" % card]).stdout.strip() if card else "") \
+            or run([tool, "--get-default-zone"]).stdout.strip() or "public"
+        return cls._firewalld(tool, "add", rule), rule
+
+    @classmethod
+    def closing(cls, rule):
+        """The commands that take it back; none if that firewall was uninstalled."""
+        tool = admin_tool("ufw" if rule["kind"] == "ufw" else "firewall-cmd")
+        if not tool:
+            return []
+        return [[tool, "delete", "allow"] + cls._ufw_rule(rule["ports"])] if rule["kind"] == "ufw" \
+            else cls._firewalld(tool, "remove", rule)
+
+    @staticmethod
+    def _ufw_rule(ports):
+        # 0.0.0.0/0 makes it one rule for IPv4, which is all the servers use.
+        return ["proto", "tcp", "from", "any", "to", "0.0.0.0/0", "port", ",".join(str(p) for p in sorted(ports))]
+
+    @staticmethod
+    def _firewalld(tool, what, rule):
+        # Rich rules, so that ports the player opened themselves stay open when sharing stops.
+        rules = ["--%s-rich-rule=rule family=ipv4 port port=%d protocol=tcp accept" % (what, p) for p in rule["ports"]]
+        return [[tool, "--zone=" + rule["zone"]] + rules, [tool, "--permanent", "--zone=" + rule["zone"]] + rules]
+
+
+class ShareServer:
+    """Hosting for friends over the internet, like the Hub's Share Server: the router and the firewall let the
+    game's ports in, the servers hand out this PC's public address, and the game server opens an HTTPS port with
+    its own certificate for the in-game windows (Market, Shop...). The record of what was changed stays out of
+    the repack, in the Linux counterpart of the folder the Hub uses, so 'share off' can put everything back."""
+    SECURE = 8443                       # the game server's HTTPS port; it can't be changed
+    NEEDS = "com/aionemu/gameserver/services/SharedWindows.class"
+    SETTINGS = {"share": (("Server", "game-server", "config", "mygs.properties"), "gameserver.web.share"),
+                "address": (("Server", "server-address.properties"), "server.address")}
+    NEW_PORTS = "The server ports changed since you shared the server. Share it again to open the new ones."
+    SHARED = re.compile(r"^([A-F0-9]{16})/[0-9a-f]{32}$")       # gameserver.web.share: our folder / the certificate's
+    DAY = 86400
+    _supported = {}
+
+    def __init__(self, repack):
+        self.r = repack
+        self.ports = ServerPorts(repack)
+        home = os.environ.get("XDG_DATA_HOME", "")
+        self.home = home if os.path.isabs(home) else os.path.expanduser("~/.local/share")
+        self.base = os.path.join(self.home, "Aetherfall", "ShareServer")
+        self.id = hashlib.sha256(repack.p("Server").encode("utf-8", "surrogateescape")).hexdigest()[:16].upper()
+        used = self.SHARED.match(self.ports.props["game"].get("gameserver.web.share", ""))
+        if used and os.path.isfile(os.path.join(self.base, used.group(1), "state.json")):
+            self.id = used.group(1)     # the repack folder was moved or renamed while sharing
+        self.folder = os.path.join(self.base, self.id)
+        self.path = os.path.join(self.folder, "state.json")
+        self.net = self.router = None   # set by _look_around
+        self.up_to_date = False         # set by before_start
+        self.load()
+
+    # -- the record --------------------------------------------------------------------
+    def load(self):
+        try:
+            state = read_json(self.path)
+        except (OSError, ValueError):
+            state = None
+        self.state = state if isinstance(state, dict) else None
+
+    def _save(self):
+        write_text_atomic(self.path, json.dumps(self.state, indent=1), mode=0o600)
+
+    @contextlib.contextmanager
+    def _alone(self):
+        """One change to the sharing at a time, from any window or terminal."""
+        for folder in (self.base, self.folder):
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.base, "lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise AionError("Another aion.py is changing or checking the sharing right now. Try again in a moment.")
+            self.load()
+            yield
+
+    @property
+    def on(self):
+        return bool(self.state and self.state.get("ready"))
+
+    @property
+    def address(self):
+        return self.state["address"] if self.on else ""
+
+    def public_ports(self):
+        """The TCP ports friends use. The database, the links between the servers and the plain web port stay inside."""
+        windows = self.ports.props["game"].get("gameserver.marketplace.enable", "true").lower() == "true"
+        return [self.ports.values[n] for n in ("login", "game", "chat")] + ([self.SECURE] if windows else [])
+
+    def ports_changed(self):
+        """Whether the server ports were changed after sharing, so the new ones aren't open yet."""
+        return self.on and sorted(self.public_ports()) != sorted(self.state["ports"])
+
+    def environment(self):
+        """What the game server needs to find its certificate: it looks in Windows' %LOCALAPPDATA%."""
+        return {"LOCALAPPDATA": self.home} if self.on else {}
+
+    HOW_TO_JOIN = ("They enter both in the Aetherfall Launcher, under %s, and press Save settings. They need repack "
+                   "0.98.32 or newer." % LAUNCHER_ADDRESS)
+
+    def how_to_join(self):
+        return ["  Address:     %s" % bold(self.address), "  Login port:  %s" % bold(str(self.ports.values["login"])),
+                self.HOW_TO_JOIN]
+
+    # -- the network -------------------------------------------------------------------
+    def _at_home(self):
+        """Whether this PC is still behind the router it was shared through. A laptop may be somewhere else."""
+        before, now = self.state.get("router"), self.net.router_mac()
+        return not (before and now and before != now)
+
+    def _look_around(self, by_hand, anywhere=False):
+        """This PC's public address. Raises AionError if friends can't get in at all. anywhere: also through another
+        router than before, which is only asked for anything when the player shares the server again."""
+        self.net, self.router = HomeNetwork(), None
+        if not anywhere and not self._at_home():
+            raise AionError("This PC is on another network than when you shared the server. Share the server again to let "
+                            "friends in through this one.")
+        if not self.net.direct and not by_hand:
+            self.router = Router.find(self.net.gateway, self.net.lan)
+        own = self.net.lan if self.net.direct else self.router.external if self.router else ""
+        if own and not is_public_ip(own):
+            shared = ipaddress.IPv4Address(own) in ipaddress.ip_network("100.64.0.0/10")
+            raise AionError(
+                "Your router's own internet address is %s, which isn't a public one, so nobody outside can connect to "
+                "this PC. %s" % (own, "Your internet provider shares one address between several customers. Ask them "
+                                 "for a public IPv4 address." if shared else
+                                 "Either your internet provider shares one address between several customers (ask them "
+                                 "for a public IPv4 address), or there are two routers in a row at home: switch one to "
+                                 "bridge mode, or forward the ports on both yourself and choose that when you share "
+                                 "(--manual)."))
+        seen = public_address()
+        if own and seen and own != seen:
+            raise AionError("Your router's internet address is %s, but websites see you at %s. Turn off any VPN or proxy, "
+                            "then try again." % (own, seen))
+        if not (seen or own):
+            raise AionError("Couldn't find out your internet address: api.ipify.org didn't answer. Try again in a few "
+                            "minutes.")
+        if not is_public_ip(seen or own):
+            raise AionError("Your internet address (%s) isn't a public one, so nobody outside can connect to this PC."
+                            % (seen or own))
+        return seen or own
+
+    @property
+    def mark(self):
+        return "Aetherfall-Share-" + self.id[:8]        # the name of our forwards on the router
+
+    def _forward(self, port):
+        """Have the router send a port to this PC. Raises RouterRefused or OSError if it won't."""
+        st, now = self.state, self.router.get(port)
+        ours = bool(now) and (now[3] == self.mark or (port in st["owned"] and now[0] in (st.get("lan"), self.net.lan)))
+        if now and now[:3] == (self.net.lan, port, True):
+            if ours:
+                if port not in st["owned"]:
+                    st["owned"].append(port)
+                    self._save()
+                with contextlib.suppress(RouterRefused):
+                    self.router.add(port, self.mark)        # again, because newer routers forget forwards after a week
+            return                          # a forward made by hand stays as it is, also when sharing stops
+        if now and not ours:
+            raise AionError("Your router already sends TCP %d to %s%s. Remove that forward on the router's page%s, then "
+                            "try again." % (port, "port %d of this PC" % now[1] if now[0] == self.net.lan else now[0],
+                                            " (\"%s\")" % now[3] if now[3] else "",
+                                            "" if port == self.SECURE else ", or give your server another port (Server "
+                                            "settings > Ports)"))
+        if now:
+            self.router.remove(port)        # ours, from before this PC's home address changed
+        if port not in st["owned"]:
+            st["owned"].append(port)
+            self._save()
+        try:
+            self.router.add(port, self.mark)
+        except RouterRefused as e:
+            st["owned"].remove(port)
+            self._save()
+            if e.code != 718:
+                raise
+            raise AionError("Your router already sends TCP %d to another device. Remove that forward on the router's "
+                            "page, then try again." % port)
+
+    def _open_router(self, ports):
+        """Forward the ports to this PC. Returns those that have to be forwarded by hand."""
+        st = self.state
+        if self.net.direct:
+            return []
+        if self.router is None:
+            return list(ports)
+        web = self.ports.values["web"]
+        try:
+            plain = self.router.get(web)
+        except (RouterRefused, OSError):
+            plain = None
+        if plain and plain[2]:
+            raise AionError("Your router lets TCP %d in, the game server's unencrypted web port. Remove that forward on "
+                            "the router's page first: friends use the encrypted port %d instead." % (web, self.SECURE))
+        by_hand = []
+        st.pop("refused", None)
+        for port in ports:
+            try:
+                self._forward(port)
+            except RouterRefused as e:
+                st["refused"] = e.code
+                by_hand.append(port)
+            except OSError:
+                by_hand.append(port)
+        for port in [p for p in st["owned"] if p not in ports]:
+            self._close_router([port])      # the server ports changed
+        return by_hand
+
+    def _close_router(self, ports):
+        """Take back our own forwards. Returns the ones that may still be there."""
+        st, left = self.state, []
+        for port in list(ports):
+            try:
+                now = self.router.get(port)
+                if now and now[3] != self.mark and now[0] not in (st.get("lan"), self.net.lan):
+                    now = None              # somebody else's by now
+                if now:
+                    self.router.remove(port)
+                    if self.router.get(port):
+                        raise RouterRefused(0)
+                st["owned"].remove(port)
+                self._save()
+            except (RouterRefused, OSError):
+                left.append(port)
+        return left
+
+    def _reaches_itself(self, address):
+        """Whether this PC gets to its own servers through the public address, as the game on it has to. Many
+        routers turn such connections around (NAT loopback), but not all."""
+        port, listener = self.ports.values["game"], None
+        try:
+            if not open_to_network(port):           # nothing there yet: listen for a moment instead of the server
+                listener = socket.create_server((address if has_address(address) else route_source(address), port))
+                listener.settimeout(2)
+            socket.create_connection((address, port), timeout=3).close()
+            if listener:
+                listener.accept()[0].close()
+            return True
+        except OSError:
+            return False
+        finally:
+            if listener:
+                listener.close()
+
+    def make_reachable_here(self):
+        """Lets the game on this PC connect to the public address when the router can't turn it around: the address
+        is added to this PC's loopback interface, until the next restart of the PC. True if it works."""
+        address = self.state["address"]
+        if self._reaches_itself(address):
+            return True
+        ip, old = admin_tool("ip"), self.state.get("loop")
+        if not ip:
+            return False
+        commands = [[ip, "address", "replace", address + "/32", "dev", "lo", "scope", "host"]]
+        if old and old != address and has_address(old):
+            commands.append([ip, "address", "del", old + "/32", "dev", "lo"])
+        self.state["loop"] = address
+        self._save()
+        return as_root(commands, "Your router doesn't let this PC reach itself at %s, so your own game couldn't join. "
+                                 "Giving this PC that address too fixes it, until you restart the PC." % address) \
+            and self._reaches_itself(address)
+
+    # -- the certificate ---------------------------------------------------------------
+    def _identity(self, address):
+        """Make sure there's a valid certificate for the address. True if it's a new one."""
+        have, now = self.state.get("identity") or {}, time.time()
+        if have.get("address") == address and have.get("expires", 0) > now + 30 * self.DAY \
+                and all(os.path.isfile(os.path.join(self.folder, have["batch"], f)) for f in ("identity.pfx", "identity.txt")):
+            return False
+        batch = uuid.uuid4().hex
+        folder = os.path.join(self.folder, batch)
+        os.mkdir(folder, 0o700)
+        fingerprint = self._make_certificate(address, folder)
+        self.state["identity"] = {"batch": batch, "address": address, "expires": now + 365 * self.DAY,
+                                  "fingerprint": fingerprint}
+        self._save()
+        return True
+
+    @staticmethod
+    def _make_certificate(address, folder):
+        """Write identity.pfx and its password, identity.txt, as the Hub makes them, with the openssl program.
+        Returns the certificate's SHA-256: friends' games get that through their game connection and accept no
+        other certificate."""
+        openssl = shutil.which("openssl") or "openssl"
+        settings = ("[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = extra\n[name]\nCN = %s\n[extra]\n"
+                    "subjectAltName = IP:%s\nextendedKeyUsage = critical,serverAuth\nbasicConstraints = critical,CA:FALSE\n"
+                    % (address, address))
+        now = datetime.datetime.now(datetime.timezone.utc)
+        dates = [(now + datetime.timedelta(**d)).strftime("%Y%m%d%H%M%SZ") for d in ({"minutes": -10}, {"days": 365})]
+        password = secrets.token_urlsafe(32)
+        with tempfile.TemporaryDirectory(dir=folder) as work:
+            pem, pfx = os.path.join(work, "both.pem"), os.path.join(work, "identity.pfx")
+            # Valid from ten minutes ago in case a friend's clock is slow; openssl before 3.4 can only start it now.
+            for valid in (["-not_before", dates[0], "-not_after", dates[1]], ["-days", "365"]):
+                made = run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-config", "/dev/stdin",
+                            "-keyout", pem, "-out", pem] + valid, input_data=settings.encode())
+                if made.returncode == 0:
+                    break
+            else:
+                raise AionError("openssl couldn't make the certificate: %s" % made.stderr.strip()[-300:])
+            run([openssl, "pkcs12", "-export", "-name", "aetherfall", "-passout", "env:AION_SHARE_PASSWORD", "-in", pem,
+                 "-out", pfx], env=dict(os.environ, AION_SHARE_PASSWORD=password), check=True)
+            with open(pem) as f:
+                text = f.read()
+            with open(pfx, "rb") as f:
+                write_bytes_atomic(os.path.join(folder, "identity.pfx"), f.read(), 0o600)
+        write_text_atomic(os.path.join(folder, "identity.txt"), password, 0o600)
+        certificate = re.search(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", text, re.S).group(0)
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest()
+
+    def _forget_identities(self, keep=None):
+        """Delete the certificates, except the one in use."""
+        try:
+            for name in os.listdir(self.folder):
+                if re.match(r"^[0-9a-f]{32}$", name) and name != keep:
+                    shutil.rmtree(os.path.join(self.folder, name), ignore_errors=True)
+        except OSError:
+            pass
+
+    # -- the two server settings -------------------------------------------------------
+    @staticmethod
+    def _find_setting(text, key):
+        """The line that sets key in a .properties file, as a match. Java uses the last one."""
+        found = list(re.finditer(r"(?m)^[ \t]*%s(?:[ \t]*[=:][ \t]*|[ \t]+)([^\r\n]*)" % re.escape(key), text))
+        return found[-1] if found else None
+
+    def _write_setting(self, name, value):
+        """Set one of the two, remembering the line that was there. True if the file changed."""
+        parts, key = self.SETTINGS[name]
+        path, line, before = self.r.p(*parts), "%s = %s" % (key, value), self.state["before"]
+        try:
+            with open(path, "rb") as f:
+                text, existed = f.read().decode("latin-1"), True        # byte for byte, whatever the encoding
+        except FileNotFoundError:
+            text, existed = "", False
+        m = self._find_setting(text, key)
+        if m and m.group(1).strip() == value:
+            return False
+        if name not in before or not m or m.group(0).strip() != before[name]["line"]:
+            old = m.group(0) if m else None
+            if m and self.SHARED.match(m.group(1).strip()):
+                old = None                  # from an earlier sharing that left no record, such as the Hub's
+            elif m and name == "address" and not before and self.ports.props["game"].get("gameserver.web.share"):
+                old = key + " ="            # the same
+            before[name] = {"old": old, "existed": existed, "newline": bool(text) and not text.endswith("\n")}
+        before[name]["line"] = line
+        self._save()
+        if m:
+            text = text[:m.start()] + line + text[m.end():]
+        else:
+            newline = "\r\n" if "\r\n" in text else "\n"
+            text += (newline if before[name]["newline"] else "") + line + newline
+        write_bytes_atomic(path, text.encode("latin-1"))
+        return True
+
+    def _restore_setting(self, name):
+        """Put back the line that was there. True if the file changed."""
+        parts, key = self.SETTINGS[name]
+        path, kept = self.r.p(*parts), self.state["before"].get(name)
+        if not kept:
+            return False
+        try:
+            with open(path, "rb") as f:
+                text = f.read().decode("latin-1")
+        except FileNotFoundError:
+            text = ""
+        m = self._find_setting(text, key)
+        ours = bool(m) and m.group(0).strip() == kept["line"]       # otherwise somebody changed it since: leave it
+        if ours:
+            start, end = m.span()
+            if kept["old"] is not None:
+                text = text[:start] + kept["old"] + text[end:]
+            else:
+                end += len(re.match(r"\r?\n?", text[end:]).group(0))
+                before, after = text[:start], text[end:]
+                if kept["newline"] and not after:
+                    before = re.sub(r"\r?\n\Z", "", before)
+                text = before + after
+            if text or kept["existed"]:
+                write_bytes_atomic(path, text.encode("latin-1"))
+            else:
+                os.unlink(path)
+        del self.state["before"][name]
+        self._save()
+        return ours
+
+    def _write_settings(self, address):
+        """Point the servers at the address and the certificate. True if something changed."""
+        value = "%s/%s" % (self.id, self.state["identity"]["batch"])
+        changed = [self._write_setting("address", address), self._write_setting("share", value)]
+        self.ports.reload()
+        if self.ports.props["game"].get("gameserver.web.share") != value:
+            raise AionError("Server/game-server/config/aetherfall-mods.properties sets gameserver.web.share itself. "
+                            "Remove that line, then try again.")
+        return any(changed)
+
+    # -- turning it on -----------------------------------------------------------------
+    def question(self, running):
+        """What sharing means, before anything is done."""
+        names = self.ports.props["login"].get("loginserver.accounts.autocreate", "true").lower() == "true"
+        return ["Your router and this PC's firewall are asked to let TCP %s in. If the router can't be asked, you'll see "
+                "what to forward by hand." % and_list(self.public_ports()),
+                "Anyone who knows your internet address can connect. %sGive your own accounts strong passwords, admin "
+                "accounts above all." % ("Logging in with a new name creates an account. " if names else ""),
+                "api.ipify.org tells this PC its internet address, and portchecker.io tests the ports from outside. They "
+                "learn that address and the port numbers, nothing else.",
+                "The servers %s. Stop sharing closes everything again and puts your settings back."
+                % ("restart, which disconnects everyone who's playing" if running else "start if they aren't running")]
+
+    def supported(self):
+        """Whether the game server can be shared: 0.98.32 and newer can."""
+        for jar in glob.glob(os.path.join(glob.escape(self.r.p("Server", "game-server", "libs")), "game-server*.jar")):
+            try:
+                about = os.stat(jar)
+                key = jar, about.st_mtime_ns, about.st_size
+                if key not in self._supported:
+                    with zipfile.ZipFile(jar) as z:
+                        self._supported[key] = self.NEEDS in z.namelist()
+                if self._supported[key]:
+                    return True
+            except (OSError, zipfile.BadZipFile):
+                pass
+        return False
+
+    def _assert_possible(self, ctx):
+        if not self.supported():
+            raise AionError("Sharing needs repack 0.98.32 or newer; this is %s. Update it first: %s update"
+                            % (self.r.version, nice_path(SCRIPT_PATH)))
+        if not shutil.which("openssl"):
+            raise AionError("Sharing needs the openssl program: sudo pacman -S openssl")
+        self.ports.assert_startable()
+        for name, port in self.ports.values.items():
+            if port == self.SECURE:
+                raise AionError("Sharing needs TCP %d for the in-game windows, but \"%s\" uses it. Give that another port "
+                                "first (Server settings > Ports)." % (port, self.ports.LABELS[name][0]))
+        if self.SECURE in listening_ports() and not (self.on and ctx.runtime.is_running("game-server")):
+            names = port_listener_names(self.SECURE)
+            raise AionError("Another program uses TCP %d, which sharing needs for the in-game windows%s. Close it first."
+                            % (self.SECURE, ": " + ", ".join(sorted(names)) if names else ""))
+
+    def turn_on(self, ctx):
+        args, servers = ctx.args, ctx.servers()
+        self._assert_possible(ctx)
+        running = bool(servers.running())
+        if running and not self.on and find_aion_clients() and not args.force:
+            raise AionError("The game is open, and sharing restarts the servers. Close the game first (or add --force).")
+        if not args.yes:
+            say(bold("Share this server with friends over the internet?"))
+            for line in self.question(running):
+                say("  - " + line)
+            if not sys.stdin.isatty():
+                raise AionError("Nothing was changed. Add --yes to go ahead.")
+            if not ask_yes_no("Share it?"):
+                return
+        say(bold("Sharing your server"))
+        with self._alone():
+            first = not self.on
+            try:
+                changed = self._set_up(args.manual, args.no_firewall)
+            except (AionError, OSError, KeyboardInterrupt) as e:
+                if not first or self.state is None:
+                    raise
+                say("  That didn't work out, so everything is put back as it was.")
+                left = self._take_down()[1]
+                if left and not isinstance(e, KeyboardInterrupt):
+                    raise AionError("%s\nAlso: %s" % (e, " ".join(left)))
+                raise
+        if running and (changed or not all(open_to_network(p) for p in self.public_ports())):
+            if find_aion_clients() and not args.force:
+                say(yellow("The game is open, so the servers keep their old settings for now.") +
+                    " Restart them when you're done: %s stop, then %s play" % ((nice_path(SCRIPT_PATH),) * 2))
+                return
+            say("  Restarting the servers so their new settings count...")
+            servers.stop()
+        start_everything(ctx, share=self)
+        say("Testing the way in from outside...")
+        self.report(*self.check())
+
+    def _set_up(self, by_hand, skip_firewall):
+        """Everything up to the servers' restart. True if their settings changed."""
+        address = self._look_around(by_hand, anywhere=True)
+        say("  Your internet address is %s." % bold(address))
+        if self.state is None:
+            self.state = {"ready": False, "before": {}, "owned": []}
+        st, ports = self.state, self.public_ports()
+        st["by_hand"] = self._open_router(ports)
+        st.update(manual=by_hand, lan=self.net.lan, router=self.net.router_mac())
+        self._save()
+        if not self.net.direct:
+            sent = [p for p in ports if p not in st["by_hand"]]
+            if sent:
+                say("  The router sends TCP %s to this PC (%s)." % (and_list(sent), self.net.lan))
+            if st["by_hand"]:
+                say("  The router %s, so TCP %s %s to be forwarded by hand."
+                    % ("wasn't asked" if by_hand else "didn't allow it" if self.router else "doesn't open ports by itself",
+                       and_list(st["by_hand"]), "has" if len(st["by_hand"]) == 1 else "have"))
+        if not skip_firewall:
+            self._open_firewall(ports)
+        st["address"] = address
+        if not self.net.direct and not self.make_reachable_here():
+            warn("This PC can't reach itself at %s, so the game on this PC can't join your server while it's shared. "
+                 "Friends can." % address)
+        self._identity(address)
+        changed = self._write_settings(address)
+        st.update(ports=ports, ready=True)
+        for old in ("check", "stopping"):
+            st.pop(old, None)
+        self._save()
+        self._forget_identities(keep=st["identity"]["batch"])
+        return changed
+
+    def _open_firewall(self, ports):
+        st = self.state
+        kind, have = Firewall.active(), st.get("firewall")
+        if not kind or (have and have["kind"] == kind and have.get("open") == sorted(ports)
+                        and (st.get("check") or {}).get("ok") is not False):
+            return
+        commands, rule = Firewall.opening(kind, ports)
+        if have and any(have.get(k) != v for k, v in rule.items()):
+            commands = Firewall.closing(have) + commands
+        st["firewall"] = rule               # from here on, 'share off' takes it back
+        self._save()
+        if not as_root(commands, "This PC's firewall (%s) has to let friends in." % kind):
+            st["firewall"] = have
+            self._save()
+            raise AionError("The firewall (%s) wasn't changed, so friends couldn't get in. Try again with your password, "
+                            "or let TCP %s in yourself and use '%s share on --no-firewall'."
+                            % (kind, and_list(ports), nice_path(SCRIPT_PATH)))
+        rule["open"] = sorted(ports)
+        self._save()
+        say("  The firewall (%s) lets TCP %s in." % (kind, and_list(ports)))
+
+    # -- turning it off ----------------------------------------------------------------
+    def turn_off(self, ctx):
+        if self.state is None:
+            if self.ports.props["game"].get("gameserver.web.share"):
+                raise AionError("This server was shared on another system, for example with the Hub on Windows. Stop sharing "
+                                "there. If you can't, share it here and then stop sharing.")
+            say("Your server isn't shared.")
+            return
+        servers = ctx.servers()
+        running = bool(servers.running())
+        if running and self.on and find_aion_clients() and not ctx.args.force:
+            raise AionError("The game is open, and this restarts the servers. Close the game first (or add --force).")
+        say(bold("Stopping sharing"))
+        with self._alone():
+            by_hand = (self.state or {}).get("by_hand") or []
+            changed, left = self._take_down()
+        if running and changed:
+            say("  Restarting the servers with their own settings...")
+            servers.stop()
+            start_everything(ctx, share=self)
+        if left:
+            say(yellow("Your server isn't shared anymore, but not everything could be undone:"))
+            for line in left:
+                say("  - " + line)
+            say("Run '%s share off' again to retry." % nice_path(SCRIPT_PATH))
+            return
+        say(green("Your server isn't shared anymore.") + " Everything sharing changed is back as it was.")
+        if by_hand:
+            say("If you forwarded TCP %s on the router yourself, remove that there too." % and_list(by_hand))
+
+    def _take_down(self):
+        """Undo everything. Returns (whether the server settings changed, what couldn't be undone)."""
+        st, left = self.state, []
+        changed = [self._restore_setting(name) for name in ("share", "address")]
+        st["ready"] = False
+        self._save()
+        self.ports.reload()
+        if st["owned"]:
+            self.router = None
+            try:
+                self.net = HomeNetwork()
+                if self.net.gateway and self._at_home():
+                    self.router = Router.find(self.net.gateway, self.net.lan)
+            except AionError:
+                pass
+            stay = self._close_router(st["owned"]) if self.router else list(st["owned"])
+            if stay:
+                left.append("The router %s to stop sending TCP %s to this PC. Remove %s on the router's page (called %s "
+                            "there)%s." % ("refused" if self.router else "couldn't be asked", and_list(stay),
+                                           "that forward" if len(stay) == 1 else "those forwards", self.mark,
+                                           "" if self.router else ", or retry when this PC is connected to it"))
+            else:
+                say("  The router doesn't send the ports to this PC anymore.")
+        commands, loop, ip = [], st.get("loop"), admin_tool("ip")
+        if loop and ip and has_address(loop):
+            commands.append([ip, "address", "del", loop + "/32", "dev", "lo"])
+        if st.get("firewall"):
+            commands += Firewall.closing(st["firewall"])
+        if commands and not as_root(commands, "This PC's firewall has to close again." if st.get("firewall") else
+                                    "This PC gives up its extra address again."):
+            left.append("This needs to be run as root: %s" % " && ".join(" ".join(shlex.quote(a) for a in c)
+                                                                         for c in commands))
+        else:
+            if st.get("firewall") and commands:
+                say("  The firewall is closed again.")
+            st.pop("firewall", None)
+            st.pop("loop", None)
+        self._forget_identities()
+        if left:
+            st["stopping"] = left
+            self._save()
+        else:
+            self.state = None
+            try:
+                os.unlink(self.path)
+                os.rmdir(self.folder)
+            except OSError:
+                pass
+        return any(changed), left
+
+    # -- keeping it up to date ---------------------------------------------------------
+    def before_start(self):
+        """Called before the servers start: follow what changed in the network since the last time, such as a new
+        internet address. Problems are only reported, so your own game starts all the same."""
+        if not self.on or self.net:
+            return
+        try:
+            with self._alone():
+                self._refresh()
+            self.up_to_date = True
+        except (AionError, OSError) as e:
+            warn("Sharing with friends: %s" % e)
+        if self.SECURE in listening_ports() and self.SECURE in self.public_ports():
+            warn("Another program uses TCP %d, so friends won't see the in-game windows (Market, Shop...)." % self.SECURE)
+
+    def _refresh(self):
+        st, ports = self.state, self.public_ports()
+        if self.ports_changed():
+            raise AionError(self.NEW_PORTS)
+        # A router that didn't open any port isn't asked again at every start: waiting for its answer takes seconds.
+        silent = bool(st["by_hand"]) and not st["owned"]
+        address, before, home = self._look_around(st.get("manual") or silent), st["address"], st.get("lan")
+        self._follow_router(ports)
+        self._identity(address)
+        st["address"] = address
+        self._write_settings(address)
+        if address != before:
+            st.pop("check", None)
+            say(yellow("Your internet address changed.") + " Friends now need %s instead of %s." % (bold(address), before))
+        if st["by_hand"] and home != self.net.lan:
+            warn("This PC's address at home changed from %s to %s. If your router still sends TCP %s to the old one, change "
+                 "that on its page." % (home, self.net.lan, and_list(st["by_hand"])))
+        self._save()
+        self._forget_identities(keep=st["identity"]["batch"])
+
+    def _follow_router(self, ports):
+        """Put back forwards the router lost, for example in a restart, and point them at this PC's current address."""
+        st = self.state
+        if self.router or self.net.direct:
+            st["by_hand"] = self._open_router(ports)
+        st.update(lan=self.net.lan, router=self.net.router_mac() or st.get("router"))
+        self._save()
+
+    def after_start(self):
+        if self.up_to_date:
+            say("Shared with friends: they join at %s, login port %d." % (bold(self.address), self.ports.values["login"]))
+
+    # -- testing it --------------------------------------------------------------------
+    def check(self):
+        """Test the whole way in. Returns (True, False, or None if it couldn't be tested; what's wrong)."""
+        with self._alone():
+            if not self.on:
+                raise AionError("Your server isn't shared.")
+            self._assert_up()
+            ok, problems = self._check()
+            self.state["check"] = {"time": time.time(), "ok": ok, "problems": problems}
+            self._save()
+        return ok, problems
+
+    def _assert_up(self):
+        """Raises AionError if this PC itself keeps friends out."""
+        if self.ports_changed():
+            raise AionError(self.NEW_PORTS)
+        ports, listening = [self.ports.values[n] for n in ("login", "game", "chat")], listening_ports()
+        if not any(p in listening for p in ports):
+            raise AionError("The servers aren't running, so nobody can join right now. Start them, then test again.")
+        if not all(open_to_network(p) for p in ports):
+            raise AionError("The servers are still starting, or still use their old settings. Wait until they're up, or "
+                            "restart them, then test again.")
+
+    def _check(self):
+        st, ports, problems = self.state, self.public_ports(), []
+        if self.SECURE in ports and not open_to_network(self.SECURE):
+            problems.append("The game server didn't open TCP %d, so friends won't see the in-game windows (Market, "
+                            "Shop...). Restart the servers, then test again." % self.SECURE)
+            ports = [p for p in ports if p != self.SECURE]
+        elif self.SECURE in ports and not self._windows_answer():
+            problems.append("The in-game windows (Market, Shop...) don't answer on TCP %d. Restart the servers, then "
+                            "test again." % self.SECURE)
+        try:
+            address = self._look_around(st.get("manual"))
+            if address != st["address"]:
+                return False, ["Your internet address changed from %s to %s. Share the server again to switch to it, then "
+                               "give friends the new one." % (st["address"], address)] + problems
+            self._follow_router(ports)
+        except AionError as e:
+            return False, [str(e)] + problems
+        seen = ports_seen_from_outside(ports)
+        for _ in range(2):
+            again = [p for p in ports if seen[p] is False and p not in st["by_hand"]]
+            if not again:                   # otherwise the router may just need a moment for new forwards
+                break
+            time.sleep(3)
+            seen.update(ports_seen_from_outside(again))
+        shut = [p for p in ports if seen[p] is False]
+        by_hand = [p for p in shut if p in st["by_hand"]]
+        if shut and self.router and not self.router.external:
+            problems.append("Your router doesn't report a public internet address of its own. That usually means nobody "
+                            "outside can connect, whatever it forwards: either your internet provider shares one address "
+                            "between several customers (ask them for a public IPv4 address), or there's a second router "
+                            "in front of it.")
+        if by_hand:
+            problems.append("On your router's page (usually http://%s), forward TCP %s to this PC, %s, then test again.%s"
+                            % (self.net.gateway, and_list(by_hand), self.net.lan,
+                               "" if st.get("manual") else
+                               " Or switch on UPnP there, which lets programs open ports, and share the server again."
+                               if not self.router else
+                               " Remove the old forwards called %s there first." % self.mark
+                               if [p for p in by_hand if p in st["owned"]] else
+                               " (It was asked to do that by itself, but refused: UPnP error %d.)" % st["refused"]
+                               if st.get("refused") else ""))
+        shut = [p for p in shut if p not in by_hand]
+        if shut:
+            problems.append("TCP %s can't be reached from outside, although %s. A firewall on this PC or your internet "
+                            "provider may be blocking %s." % (
+                                and_list(shut), "this PC is connected directly" if self.net.direct
+                                else "the router sends %s to this PC" % ("it" if len(shut) == 1 else "them"),
+                                "it" if len(shut) == 1 else "them"))
+        if not problems and any(seen[p] is None for p in ports):
+            return None, ["portchecker.io didn't answer, so the way in from outside couldn't be tested. Test again in a "
+                          "few minutes."]
+        return not problems, problems
+
+    def _windows_answer(self):
+        """Whether the game server shows its in-game windows over HTTPS, with our certificate."""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE      # its SHA-256 is compared instead
+        conn = http.client.HTTPSConnection("127.0.0.1", self.SECURE, timeout=10)
+        try:
+            conn.sock = context.wrap_socket(socket.create_connection(("127.0.0.1", self.SECURE), 10))
+            if hashlib.sha256(conn.sock.getpeercert(True)).hexdigest() != self.state["identity"]["fingerprint"]:
+                return False
+            conn.request("GET", "/market", headers={"Host": "%s:%d" % (self.state["address"], self.SECURE)})
+            answer = conn.getresponse()
+            return answer.status == 200 and b"Central Market" in answer.read(1 << 18)
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            conn.close()
+
+    # -- telling about it --------------------------------------------------------------
+    def report(self, ok, problems):
+        me = nice_path(SCRIPT_PATH)
+        if ok is False:
+            say(yellow("Your server is shared, but friends can't join yet:"))
+            for line in problems:
+                say("  - " + line)
+            say(dim("  Share again: %s share on    Test again: %s share check    Stop sharing: %s share off" % (me, me, me)))
+            return
+        say(green("Friends can join now:") if ok else yellow("Your server is shared. ") + " ".join(problems))
+        for line in self.how_to_join():
+            say(line)
+        say(dim("Keep this PC and the servers running while they play. Your internet address can change, for example when "
+                "the router restarts; starting the servers again takes care of that."))
+
+    def show(self):
+        st, me = self.state, nice_path(SCRIPT_PATH)
+        if not st:
+            say("Your server isn't shared. To let friends join over the internet: %s share on" % me)
+        elif st.get("stopping"):
+            say(yellow("Your server isn't shared anymore, but not everything could be undone:"))
+            for line in st["stopping"]:
+                say("  - " + line)
+            say("Retry with: %s share off" % me)
+        elif not self.on:
+            say(yellow("Sharing was interrupted while it was set up.") +
+                " Finish it with '%s share on', or undo it with '%s share off'." % (me, me))
+        else:
+            try:
+                self._assert_up()
+            except AionError as e:
+                self.report(False, [str(e)])
+                return
+            check = st.get("check")
+            tested = ("Tested %s." % datetime.datetime.fromtimestamp(check["time"]).strftime("%d %b %H:%M") if check
+                      else "Not tested from outside yet.")
+            if check and check["ok"] is False:
+                self.report(False, check["problems"])
+                say(dim("  " + tested))
+                return
+            say(green("Your server is shared. Friends join like this:"))
+            for line in self.how_to_join():
+                say(line)
+            say(dim("  %s Test it: %s share check    Stop sharing: %s share off" % (tested, me, me)))
+
+
+# --------------------------------------------------------------------------
+# Server settings (the Hub's Mods Config)
+# --------------------------------------------------------------------------
 
 class Setting:
     """One server setting. Kinds: rate (regular and premium values), int, decimal, bool, choice (one of
@@ -6022,7 +7428,6 @@ class ItemMail:
     def item_files(self):
         """The files the game server reads item definitions from, as listed in static_data.xml
         (0.98.16 added items/custom_skill_items next to items/item_templates.xml)."""
-        import xml.etree.ElementTree as ET
         base = self.r.p("Server", "game-server", "data", "static_data")
         files = []
         try:
@@ -6066,7 +7471,6 @@ class ItemMail:
         files = self.item_files()
         if not files:
             raise AionError("The game server's item list is missing (Server/game-server/data/static_data/items).")
-        import xml.etree.ElementTree as ET
         for path in files:
             for _, el in ET.iterparse(path, events=("end",)):
                 if el.tag == "item_template":
@@ -6530,10 +7934,30 @@ def cmd_ports(ctx):
     busy = [str(p) for p in sorted(set(values.values()) & listening_ports())]
     if busy:
         warn("Another program is using port %s right now. The servers can't start until it's closed." % ", ".join(busy))
-    if ports.shared_address() and changed:
+    if ShareServer(ctx.repack).on:
+        if changed:
+            warn("Friends can't join until you share the server again, which opens the new ports.")
+    elif ports.shared_address() and changed:
         say("Other PCs join through %s: allow TCP %d, %d, %d and %d through the firewall, and give them the login port."
             % (ports.shared_address(), values["login"], values["game"], values["chat"], values["web"]))
 
+
+def cmd_share(ctx):
+    share, action = ShareServer(ctx.repack), ctx.args.action
+    if action == "on":
+        share.turn_on(ctx)
+    elif action == "off":
+        share.turn_off(ctx)
+    elif action == "check":
+        if not share.on:
+            raise AionError("Your server isn't shared. Share it with: %s share on" % nice_path(SCRIPT_PATH))
+        say("Testing the way in from outside...")
+        ok, problems = share.check()
+        share.report(ok, problems)
+        if ok is False:
+            sys.exit(1)
+    else:
+        share.show()
 
 
 def cmd_performance(ctx):
@@ -6976,7 +8400,7 @@ class ControlPanel:
         win = self.win = Window()
         win.setWindowTitle("Aion Aetherfall")
         win.setWindowIcon(QtGui.QIcon.fromTheme("applications-games"))
-        win.resize(900, 640)
+        win.resize(900, 710)
         pal = win.palette()
         text, back = pal.color(QtGui.QPalette.ColorRole.WindowText), pal.color(QtGui.QPalette.ColorRole.Window)
         mix = lambda a, b: int(a * 0.55 + b * 0.45)
@@ -7011,6 +8435,10 @@ class ControlPanel:
             state.setTextFormat(QtCore.Qt.TextFormat.RichText)
             grid.addWidget(state, i, 1)
             self.state_labels[key] = state
+        grid.addWidget(self._label("Share Server"), len(self.state_labels), 0)
+        self.share_state = Qt.QLabel()
+        self.share_state.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        grid.addWidget(self.share_state, len(self.state_labels), 1)
         grid.setColumnStretch(2, 1)
         col.addLayout(grid)
         self.status_note = self._dim(self._label(wrap=True))
@@ -7023,11 +8451,19 @@ class ControlPanel:
         self.play_btn.clicked.connect(self._on_play)
         self.stop_after = Qt.QCheckBox("Stop the servers when I close the game")
         self.stop_after.setChecked(True)
+        self.launcher_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("network-connect"), "Launcher only (no servers)")
+        self.launcher_btn.setToolTip("Opens the launcher without starting your servers, to play on someone else's.\n"
+                                     "Enter their address in the launcher: %s." % LAUNCHER_ADDRESS)
+        self.launcher_btn.clicked.connect(self._on_launcher)
         self.stop_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("media-playback-stop"), "Stop servers")
         self.stop_btn.clicked.connect(self._on_stop)
+        self.share_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("network-server"), "Share server...")
+        self.share_btn.setToolTip("Let friends join your server over the internet.")
+        self.share_btn.clicked.connect(self._on_share)
+        self.share = None
         self.update_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("system-software-update"), "Check for updates")
         self.update_btn.clicked.connect(self._on_update)
-        for w in (self.play_btn, self.stop_after, self.stop_btn, self.update_btn):
+        for w in (self.play_btn, self.stop_after, self.launcher_btn, self.stop_btn, self.share_btn, self.update_btn):
             col.addWidget(w)
         top.addWidget(box, 0)
 
@@ -7057,6 +8493,8 @@ class ControlPanel:
                 ("disk", "Fewer disk writes", "The database saves once a second and busy logs are off. "
                                               "Good for the SSD."),
                 ("glamour", "Glamour skin", "The repack's glossy character textures."),
+                ("web", "Web windows on shared servers", "Lets the journey, companion and market windows open on "
+                                                         "someone else's server."),
                 ("hd", "HD world textures", "The separate 3.7 GB pack. Needs the downloaded ZIP.")):
             check = Qt.QCheckBox(title)
             check.toggled.connect(lambda on, k=key: self._on_switch(k, on))
@@ -7202,6 +8640,8 @@ class ControlPanel:
         cursor.insertText(text)
         if at_end:
             bar.setValue(bar.maximum())
+        if self.share is not None:
+            self.share.refresh()
         if self.playing() and "Opening the game launcher" in text:
             self.op_label.setText("Playing. The servers save and stop when you close the launcher and the game."
                                   if "--stop-after" in self.proc_args else "Playing.")
@@ -7234,6 +8674,11 @@ class ControlPanel:
             st["error"] = str(e)
         except Exception as e:      # keep the window alive whatever happens
             st["error"] = "Couldn't read the server status: %s" % e
+        try:
+            st["share"] = ShareServer(self.r)
+            st["share"].supported()         # looks into the game server once, here in the background
+        except Exception:
+            st["share"] = None
         self.results.put(("status", st))
 
     def refresh_settings(self):
@@ -7260,6 +8705,8 @@ class ControlPanel:
             else:
                 counts, total = g
                 out["glamour"] = "on" if counts["glamour"] == total else "off" if counts["glamour"] == 0 else "partly"
+            web = WebWindowsFix(r, cfg)
+            out["web"] = "n/a" if web.state() in ("none", "unknown") else "on" if web.wanted else "off"
             client = Client(r, cfg)
             effects = PostEffects(r)
             out["reshade"] = client.reshade_mode()
@@ -7290,6 +8737,8 @@ class ControlPanel:
                 self._show_settings(data)
             elif kind == "accounts":
                 self.admins.result(*data)
+            elif kind == "share":
+                self.share.result(data)
             elif self.mail is not None:
                 self.mail.result(kind, data)
         self._check_command()
@@ -7303,6 +8752,12 @@ class ControlPanel:
             state = ("open" if st["client"] else "closed") if key == "client" else st["rows"].get(key, "unknown")
             lab.setText("<span style='color:%s'>&#9679;</span>&nbsp;%s"
                         % (colours.get(state, c["inactive"]), state.capitalize()))
+        share = st.get("share")
+        colour, text = ("positive", "On") if share and share.on else ("neutral", "Unfinished") if share and share.state \
+            else ("inactive", "Off")
+        self.share_state.setText("<span style='color:%s'>&#9679;</span>&nbsp;%s" % (c[colour], text))
+        self.share_state.setToolTip("Friends join at %s, login port %d." % (share.address, share.ports.values["login"])
+                                    if share and share.on else "")
         if st["error"]:
             self.status_note.setText(st["error"])
         elif st["rows"].get("game-server") == "starting":
@@ -7366,6 +8821,7 @@ class ControlPanel:
         game = st.get("client", False)
         self.play_btn.setEnabled(not busy and not game)
         self.stop_after.setEnabled(not busy)
+        self.launcher_btn.setEnabled(not busy and not game)
         self.stop_btn.setEnabled((up or self.playing()) and (not busy or self.playing()))
         self.update_btn.setEnabled(not busy and not up and not game)
         self.lutris_btn.setEnabled(not busy)
@@ -7385,6 +8841,8 @@ class ControlPanel:
             self.admins.refresh()
         if self.server_settings is not None:
             self.server_settings.refresh()
+        if self.share is not None:
+            self.share.refresh()
 
     # -- buttons -------------------------------------------------------------------
     def message(self, text, detail=None):
@@ -7410,6 +8868,9 @@ class ControlPanel:
         args = ["play"] + (["--stop-after"] if self.stop_after.isChecked() else [])
         self.run_command(args, "Starting the servers and the game")
 
+    def _on_launcher(self):
+        self.run_command(["play", "--no-servers"], "Opening the launcher without your servers")
+
     def _on_stop(self):
         force = []
         if self.status.get("client"):
@@ -7417,6 +8878,9 @@ class ControlPanel:
                                 "everything saves. Stop the servers anyway?", "Stop anyway"):
                 return
             force = ["--force"]
+        elif self.status.get("share") and self.status["share"].on and not self.confirm(
+                "Stop the servers?", "Your server is shared. Friends who are playing get disconnected.", "Stop servers"):
+            return
         if self.playing():
             # The play command is only waiting for the game to close; end it, the game keeps running.
             try:
@@ -7491,6 +8955,8 @@ class ControlPanel:
             return self.run_command(["disk-writes", word], "Turning fewer disk writes %s" % word)
         if key == "glamour":
             return self.run_command(["glamour-skin", word], "Turning the Glamour skin %s" % word)
+        if key == "web":
+            return self.run_command(["web-fix", word], "Turning the web windows fix %s" % word)
         if key == "hd":
             if not on:
                 return self.run_command(["hd-textures", "off"], "Switching back to the standard textures")
@@ -7531,6 +8997,11 @@ class ControlPanel:
         if self.admins is None:
             self.admins = AdminDialog(self)
         self.admins.show()
+
+    def _on_share(self):
+        if self.share is None:
+            self.share = ShareDialog(self)
+        self.share.show()
 
     def _on_server_settings(self):
         if self.server_settings is None:
@@ -7950,6 +9421,228 @@ class AdminDialog:
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
+        self.refresh()
+
+
+class ShareDialog:
+    """Share Server in the window: the same as './aion.py share on', 'share off' and 'share check'. The test runs in
+    the window itself, not as a command, so it also works while Play waits for the game to close."""
+
+    def __init__(self, panel):
+        self.p = panel
+        Qt, QtGui, QtCore = panel.Qt, panel.QtGui, panel.QtCore
+        self.testing = False
+        self.error = ""             # why the last button didn't work out
+        self.note = ""              # what's left to do after sharing stopped
+        d = self.dialog = Qt.QDialog(panel.win)
+        d.setWindowTitle("Share server")
+        d.setWindowIcon(QtGui.QIcon.fromTheme("network-server", QtGui.QIcon.fromTheme("applications-games")))
+        d.resize(600, 360)
+        col = Qt.QVBoxLayout(d)
+        col.setSpacing(10)
+        col.addWidget(panel._dim(panel._label(
+            "Friends join your server over the internet with their own launcher. Your router and this PC's firewall let in "
+            "only the ports the game needs. Stop sharing closes them and puts your settings back.", wrap=True)))
+        self.headline = Qt.QLabel()
+        self.headline.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        font = QtGui.QFont(d.font())
+        font.setPointSizeF(font.pointSizeF() * 1.2)
+        self.headline.setFont(font)
+        col.addWidget(self.headline)
+
+        self.friends = Qt.QGroupBox("For your friends")
+        box = Qt.QVBoxLayout(self.friends)
+        line = Qt.QHBoxLayout()
+        mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        line.addWidget(panel._label("Address"))
+        self.address = Qt.QLineEdit()
+        line.addWidget(self.address, 1)
+        self.copy_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("edit-copy"), "Copy")
+        self.copy_btn.clicked.connect(self._copy)
+        line.addWidget(self.copy_btn)
+        line.addSpacing(12)
+        line.addWidget(panel._label("Login port"))
+        self.port = Qt.QLineEdit()
+        self.port.setMaximumWidth(d.fontMetrics().horizontalAdvance("0") * 10)
+        line.addWidget(self.port)
+        for field in (self.address, self.port):
+            field.setReadOnly(True)
+            field.setFont(mono)
+        box.addLayout(line)
+        box.addWidget(panel._dim(panel._label(ShareServer.HOW_TO_JOIN, wrap=True), small=True))
+        col.addWidget(self.friends)
+
+        self.details = panel._label(wrap=True)
+        self.details.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.details.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+        col.addWidget(self.details, 1)
+        self.by_hand = Qt.QCheckBox("I forward the ports on the router myself")
+        self.by_hand.setToolTip("Leave this off to have the router asked to open the ports (UPnP).")
+        col.addWidget(self.by_hand)
+
+        line = Qt.QHBoxLayout()
+        self.on_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("network-connect"), "Share server")
+        self.off_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("network-disconnect"), "Stop sharing")
+        self.test_btn = Qt.QPushButton(QtGui.QIcon.fromTheme("view-refresh"), "Test from outside")
+        self.test_btn.setToolTip("Has portchecker.io try the ports, and puts back forwards your router lost.")
+        close = Qt.QPushButton(QtGui.QIcon.fromTheme("window-close"), "Close")
+        for button, action in ((self.on_btn, self._on), (self.off_btn, self._off), (self.test_btn, self._test),
+                               (close, d.hide)):
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _checked=False, a=action: a())
+            if button is close:
+                line.addStretch(1)
+            line.addWidget(button)
+        self.copy_btn.setAutoDefault(False)
+        col.addLayout(line)
+
+    # -- what's going on ---------------------------------------------------------------
+    def _share(self):
+        return self.p.status.get("share")
+
+    def _working(self):
+        """'on' or 'off' while that command runs."""
+        args = self.p.proc_args or []
+        return args[1] if self.p.busy() and args[:1] == ["share"] else None
+
+    def _servers_up(self):
+        rows = self.p.status.get("rows", {})
+        return all(rows.get(s.name) == "running" for s in SERVERS)
+
+    def _situation(self):
+        """(colour, headline, details)"""
+        share, working = self._share(), self._working()
+        if working:
+            return "neutral", "Sharing your server..." if working == "on" else "Stopping sharing...", self._last_line()
+        if self.testing:
+            return "neutral", "Testing the way in from outside...", "This can take half a minute."
+        if share is None:
+            return "inactive", "One moment...", ""
+        st, test = share.state, (share.state or {}).get("check")
+        if not st:
+            where = ("neutral", "Not shared", self.error) if self.error else ("inactive", "Not shared", self.note)
+            return where if share.supported() else (
+                "inactive", "Not shared", "Sharing needs repack 0.98.32 or newer. Update the repack first.")
+        if st.get("stopping"):
+            return "neutral", "Not shared anymore, but not everything could be undone", "\n\n".join(st["stopping"])
+        if not share.on:
+            return "neutral", "The setup was interrupted", "Share the server again to finish it, or stop sharing to undo it."
+        if self.error:
+            return "negative", "Shared, but something went wrong", self.error
+        if share.ports_changed():
+            return "negative", "Friends can't join yet", share.NEW_PORTS
+        if test and test["ok"] is False and self._servers_up():
+            return "negative", "Friends can't join yet", "\n\n".join(test["problems"])
+        if not self._servers_up():
+            return "neutral", "Shared, but the servers aren't all running", "Friends can join once the servers are up: " \
+                "press Play, or Start servers here."
+        if test and test["ok"]:
+            return "positive", "Friends can join", "Tested from outside %s. Keep this PC and the servers running while " \
+                "they play. Your internet address can change, for example when the router restarts; starting the servers " \
+                "again takes care of that." % self._when(test["time"])
+        return "neutral", "Shared, but not tested from outside yet", "\n\n".join(test["problems"]) if test else ""
+
+    @staticmethod
+    def _when(moment):
+        minutes = int((time.time() - moment) / 60)
+        if minutes < 1:
+            return "just now"
+        if minutes < 60:
+            return "%d minute%s ago" % (minutes, "" if minutes == 1 else "s")
+        return datetime.datetime.fromtimestamp(moment).strftime("on %d %b at %H:%M")
+
+    def _last_line(self):
+        """What the running command is doing, without the details that only the main window shows."""
+        lines = [l.strip() for l in self.p.log_text().splitlines()]
+        lines = [l for l in lines if l and not re.match(r"[./(]|Rule|Skipping|success|db  |login  |chat  |game  ", l)]
+        return (lines[-1] + "\n\n" if lines else "") + "The main window shows every step."
+
+    def refresh(self):
+        """Called when the window's status changes, and for every line a command prints."""
+        share, busy, working = self._share(), self.p.busy(), self._working()
+        colour, title, details = self._situation()
+        self.headline.setText("<span style='color:%s'>&#9679;</span>&nbsp;<b>%s</b>" % (self.p.colours[colour], title))
+        self.details.setText(details)
+        on, state = bool(share and share.on), share.state if share else None
+        self.friends.setVisible(on and not working)
+        if on:
+            self.address.setText(share.address)
+            self.port.setText(str(share.ports.values["login"]))
+        game = self.p.status.get("client", False)
+        free = bool(share) and not busy and not self.testing and not game
+        self.on_btn.setText("Share again" if on else "Share server")
+        self.on_btn.setEnabled(free and share.supported())
+        self.off_btn.setEnabled(free and state is not None)
+        why = "Close the game and its launcher first: this restarts the servers." if game or self.p.playing() else ""
+        for button in (self.on_btn, self.off_btn):
+            button.setToolTip(why)
+        self.test_btn.setEnabled(on and not self.testing and not working and self._servers_up())
+        self.by_hand.setEnabled(free)
+
+    def show(self):
+        if not self.dialog.isVisible():
+            self.error = self.note = ""
+            share = self._share()
+            self.by_hand.setChecked(bool(share and share.on and share.state.get("manual")))
+        self.dialog.show()
+        self.dialog.raise_()
+        self.dialog.activateWindow()
+        self.refresh()
+        self.p.refresh_status()
+
+    # -- buttons -----------------------------------------------------------------------
+    def _copy(self):
+        self.p.Qt.QApplication.clipboard().setText(self.address.text())
+        self.copy_btn.setText("Copied")
+        self.p.QtCore.QTimer.singleShot(1500, lambda: self.copy_btn.setText("Copy"))
+
+    def _on(self):
+        share = self._share()
+        running = any(v in ("running", "starting") for k, v in self.p.status.get("rows", {}).items() if k != "db")
+        if not share or not self.p.confirm("Share this server with friends over the internet?",
+                                           "\n\n".join(share.question(running)), "Share server"):
+            return
+        self._command(["on", "--yes"] + (["--manual"] if self.by_hand.isChecked() else []), "Sharing your server")
+
+    def _off(self):
+        running = any(v in ("running", "starting") for k, v in self.p.status.get("rows", {}).items() if k != "db")
+        if self.p.confirm("Stop sharing your server?", "The ports are closed and your settings put back." + (
+                " The servers restart, which disconnects everyone who's playing." if running else ""), "Stop sharing"):
+            self._command(["off"], "Stopping sharing")
+
+    def _command(self, args, title):
+        self.error = self.note = ""
+
+        def done(code, text):
+            if code != 0:
+                why = text.rpartition("Error:")[2] if "Error:" in text else text.strip().rpartition("\n")[2]
+                self.error = " ".join(why.split()) or "It didn't finish. The main window shows what happened."
+            self.note = " ".join(l for l in text.splitlines() if l.startswith("If you forwarded"))
+            self._changed()
+        self.p.run_command(["share"] + args, title, after=done)
+        self.refresh()
+
+    def _test(self):
+        self.testing, self.error, self.note = True, "", ""
+        self.refresh()
+
+        def work():
+            try:
+                ShareServer(self.p.r).check()
+                error = ""
+            except Exception as e:      # shown in the dialog
+                error = str(e)
+            self.p.results.put(("share", error))
+        threading.Thread(target=work, daemon=True).start()
+
+    def result(self, error):
+        self.testing, self.error = False, error
+        self._changed()
+
+    def _changed(self):
+        """Forget what was read before; the window's next status brings the new state."""
+        self.p.status.pop("share", None)
+        self.p.refresh_status()
         self.refresh()
 
 
@@ -8418,8 +10111,11 @@ def build_parser():
 
     sp = add("play", cmd_play, "start whatever isn't running, then open the game")
     sp.add_argument("--allow-db-upgrade", action="store_true", help="allow a newer MariaDB to upgrade the data")
-    sp.add_argument("--stop-after", action="store_true",
-                    help="wait, and save and stop the servers when the launcher and game close")
+    how = sp.add_mutually_exclusive_group()
+    how.add_argument("--stop-after", action="store_true",
+                     help="wait, and save and stop the servers when the launcher and game close")
+    how.add_argument("--no-servers", action="store_true",
+                     help="open only the launcher and leave your servers off, to play on someone else's server")
     sp = add("start", cmd_start, "start the database and servers without opening the game")
     sp.add_argument("--allow-db-upgrade", action="store_true", help="allow a newer MariaDB to upgrade the data")
     sp.add_argument("--db-only", action="store_true", help="only the database, not the servers")
@@ -8451,6 +10147,8 @@ def build_parser():
     sp = add("hd-textures", cmd_hd_textures, "switch the optional HD world textures on or off")
     sp.add_argument("action", choices=["status", "on", "off"], help="status, on or off")
     sp.add_argument("zip", nargs="?", help="the downloaded Aetherfall-HD-Textures-*.zip (for 'on')")
+    sp = add("web-fix", cmd_web_fix, "fix for the in-game web windows on someone else's shared server (on by itself)")
+    sp.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"], help="status, on or off")
     sp = add("glamour-skin", cmd_glamour_skin, "switch the repack's glossy 'Glamour skin' character textures on or off")
     sp.add_argument("action", choices=["status", "on", "off"], help="status, on or off")
     sp = add("reshade", cmd_reshade, "ReShade-style effects through vkBasalt: the repack's, FSR sharpening, or your own")
@@ -8484,6 +10182,15 @@ def build_parser():
     sp.add_argument("values", nargs="*", metavar="name=port",
                     help="for set: e.g. login-bridge=9015 web=8191 (names: %s)" % ", ".join(ServerPorts.DEFAULTS))
     sp.add_argument("--no-launcher", action="store_true", help="don't change the login port in the game launcher")
+    sp = add("share", cmd_share, "let friends join your server over the internet (like the Hub's Share Server)")
+    sp.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "check"],
+                    help="status (default), on, off (closes everything and puts your settings back), or check (tests it "
+                         "from outside)")
+    sp.add_argument("-y", "--yes", action="store_true", help="for on: don't ask before sharing")
+    sp.add_argument("--force", action="store_true", help="restart the servers even if the game is open")
+    sp.add_argument("--manual", action="store_true",
+                    help="for on: don't ask the router to open the ports; you've forwarded them yourself")
+    sp.add_argument("--no-firewall", action="store_true", help="for on: leave this PC's firewall alone")
     sp = add("disk-writes", cmd_disk_writes, "fewer database and log writes, for SSDs (shared with the Windows tool)")
     sp.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"], help="status, on or off")
     sp = add("lutris", cmd_lutris, "add Aion Aetherfall to Lutris (it opens the control window)")
